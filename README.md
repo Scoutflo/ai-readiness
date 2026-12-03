@@ -101,34 +101,25 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
+**0.1.253** makes the AWS audits say `unknown` where they could not read: a
+missing S3 permission no longer flags every bucket as having no lifecycle rule,
+and databases you run on your own EC2 hosts are named as not assessed. EKS node
+groups are now captured. If your audit role predates this release, check the
+[AWS read-only policy](skills/connect/references/providers.md) for the added
+`ecs`/`eks` List and S3 read actions. `/scoutflo:checkpoint` also treats `ALL`
+or `all,` as "audit everything". The new AWS reads are not yet proven against a
+live account.
+
 **0.1.252** fixes three audit checks that gave wrong results. The Zenduty audit
 now reads every page of triggered incidents, the ELK audit no longer flags every
 rule without a summary action as noisy, and the AWS audit reports an alarm whose
 notification topic has no subscribers.
 
-**0.1.251** makes `/scoutflo:checkpoint` save the scope you actually chose.
-Service names with quotes or backslashes now save correctly instead of silently
-falling back to auditing everything, choosing `all` clears the saved scope
-rather than storing `all` as a service name, and the skill lists only services
-discovered in your estate, never placeholder names. Contributed by
+**0.1.251** makes `/scoutflo:checkpoint` save the scope you actually chose,
+including service names with quotes or backslashes. Contributed by
 [@milkandvodka](https://github.com/milkandvodka).
 
-**0.1.250** keeps Azure reads, cost checks and resumed work on the selected
-subscription. Failed or incomplete reads stay unassessed, disabled alerts do
-not count as coverage, and same-name action groups remain distinct. Azure and
-combined Slack briefs use the selected environment's credential and report a
-send only when it succeeds.
-
-**0.1.249** added setup links for all 16 Azure and 18 Splunk On-Call findings in
-combined reports, so each finding can lead to the relevant guarded repair.
-
-The source-to-paging improvements from 0.1.247 remain:
-
-- **Stronger source-to-paging proof.** Datadog and HyperDX source evidence can feed On-Call verification with exact target and collection binding. Several routes share one bounded management read; handles and intermediate webhooks stay unverified until matched.
-- **Safer, more accurate collection.** Secret-bearing messages, queries and URLs are projected before saving. Datadog reads the selected account/site; HyperDX distinguishes missing receivers from partial reads and keeps source/dashboard checks independent of alert count.
-- **Current reports stay tied to this run.** Combined views use validated completed targets and show unfinished targets as unassessed; old same-day files cannot inflate coverage.
-- **Regional identities stay separate.** Correlation requires evidenced account/cluster identity and active state. Missing target inventories remain unknown. A local estate topology view preserves configuration links separately from observed traffic.
-- **Useful fatigue analysis without invented history.** Standalone HyperDX configuration review joins the existing noise analysis. Source fires, On-Call incidents and human receipt keep their separate meanings; existing configs, reports and skill names remain supported.
+Older releases: [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
 
@@ -188,7 +179,7 @@ Then **fully restart** Claude Code / Claude.app so the new skills load — or, i
 1. **`/scoutflo:connect`** — tell it which integrations you use (Grafana, Sentry, PagerDuty, Datadog, ELK/Kibana, JSM Operations, Zenduty, Splunk On-Call, groundcover, Prometheus, DigitalOcean, GCP, AWS, whatever applies). For each one it shows you the exact click-path to create a minimal-scope, read-only credential in that provider's own UI, and the exact command to export it in your own shell. It never asks you to paste a token into the chat, and never runs that command for you.
 2. **`/scoutflo:doctor`** — checks configuration, credential presence and scoped read-only access for each configured integration. A target can need several probes; each result states what was verified and what remains unknown.
 3. **`/scoutflo:map-topology`** (recommended, one time) — builds a real map of your services from the best source you have: Kubernetes/Istio, or your cloud inventory + APM on a non-Kubernetes estate; on AWS, Cloud Mode also maps the databases/caches/queues behind your services and the evidence-backed connections to them. Once this exists, every audit report uses your actual service names instead of generic ones.
-4. **Run your first audit** — pick whichever matches what you connected: `/scoutflo:audit-prometheus` (the deep **Prometheus** server + rule-engine plane — scrape/`up` coverage, TSDB cardinality, WAL/compaction, remote-write, config reload, rule health), `/scoutflo:audit-lgtm` (the LGTM/VictoriaMetrics stores; pair with `/scoutflo:audit-alertmanager` for the Prometheus→Alertmanager paging path), `/scoutflo:audit-grafana`, `/scoutflo:audit-sentry`, `/scoutflo:audit-pagerduty`, `/scoutflo:audit-datadog`, `/scoutflo:audit-elk`, `/scoutflo:audit-jsm`, `/scoutflo:audit-zenduty`, `/scoutflo:audit-splunk-oncall`, `/scoutflo:audit-groundcover`, `/scoutflo:audit-alertmanager`, `/scoutflo:audit-digitalocean`, `/scoutflo:audit-gcp`, `/scoutflo:audit-azure`, or `/scoutflo:audit-aws`. Or run everything you've configured at once with `/scoutflo:audit-all`.
+4. **Run your first audit** — pick whichever matches what you connected: `/scoutflo:audit-prometheus` (the deep **Prometheus** server + rule-engine plane — scrape/`up` coverage, TSDB cardinality, WAL/compaction, remote-write, config reload, rule health), `/scoutflo:audit-lgtm` (the LGTM/VictoriaMetrics stores; pair with `/scoutflo:audit-alertmanager` for the Prometheus→Alertmanager paging path), `/scoutflo:audit-grafana`, `/scoutflo:audit-sentry`, `/scoutflo:audit-pagerduty`, `/scoutflo:audit-datadog`, `/scoutflo:audit-elk`, `/scoutflo:audit-jsm`, `/scoutflo:audit-zenduty`, `/scoutflo:audit-splunk-oncall`, `/scoutflo:audit-groundcover`, `/scoutflo:audit-alertmanager`, `/scoutflo:audit-digitalocean`, `/scoutflo:audit-gcp`, `/scoutflo:audit-azure`, `/scoutflo:audit-aws`, `/scoutflo:audit-kubernetes`, `/scoutflo:audit-newrelic`, `/scoutflo:audit-signoz`, or `/scoutflo:audit-clickstack`. Or run everything you've configured at once with `/scoutflo:audit-all`.
 5. **Read the report** in `./scoutflo-audits/<target>/<date>/report.md` — an evidence-backed breakdown with a direct pointer to the fix for each finding. Scored audits show readiness and assessment coverage; the cost audit ranks savings separately.
 
 That's it — nothing else is required to get real value out of this.
@@ -222,6 +213,9 @@ Credentials come from your environment, configured provider authentication or th
 | `/scoutflo:rca` | Ask *"why is `<service>` failing — give me the RCA?"* — evidence-cited root cause correlated across every report + topology + business context, with a confidence level and an honest list of what it couldn't determine |
 | `/scoutflo:migration-plan` | Read-only migration **plan** between observability providers (currently Datadog → SigNoz): a complete evidence-cited inventory — what to migrate, what to fix first, what to drop (with the audit's proof), what the target already covers, what has no equivalent — plus the dual-write/cutover playbook. Plans only; it changes nothing on either side |
 | `/scoutflo:schedule-audits` | Sets up recurring audits via GitHub Actions, cron, or a Claude cloud schedule |
+| `/scoutflo:checkpoint` | On a large estate, pick which discovered services and regions to audit and save that scope for the next run |
+| `/scoutflo:correlation-engine` | Finds shared-resource overlaps and possible dependency chains across the audits you have run |
+| `/scoutflo:alert-fatigue` | Non-scored noise analysis from audit findings and, when readable, fire or incident history |
 
 **Audits** — read-only and evidence-backed. Scored audits show readiness alongside assessment coverage; `audit-cost` produces a separate ranked-savings report. Applicable alert-hygiene checks can assess debounce, grouping and routing, while measured flapping or fire counts need their own history evidence. A high score over a partial assessment is not an all-clear:
 
@@ -241,7 +235,7 @@ Credentials come from your environment, configured provider authentication or th
 | `/scoutflo:audit-zenduty` | Zenduty (Xurrent IMR) paging: single-point-of-failure escalations, empty on-call rotations, disabled or deprecated (API-Integration) ingestion, alert-rule and `collation` noise controls (suppress drop-alls, flapping guards, entity_id dedup), open-ended recurring maintenance windows, and unacked aging — with MTTA/MTTR from Zenduty's own analytics, paced against tight per-endpoint rate limits |
 | `/scoutflo:audit-splunk-oncall` | **Splunk On-Call (VictorOps)** setup quality and AI SRE readiness: effective paging paths, notification policies, maintenance, alert rules, current/future coverage, incident response and recurrence, workload and diagnostic context; blocked evidence stays visible |
 | `/scoutflo:audit-groundcover` | groundcover monitors: per-monitor firing hygiene (`pendingFor` debounce, hysteresis resolve threshold, auto-resolve, no-data and execution-error state), notification noise (re-notification storms, resolve-churn, route-bypass, detect-but-page-nobody), paused monitors and open-ended recurring silences, and dead workflow destinations — honest about groundcover's no-grouping/no-inhibition/no-dedup ceiling |
-| `/scoutflo:audit-kubernetes` | Kubernetes security and configuration: pod security policies, RBAC rules, network policies, resource limits, cluster exposure |
+| `/scoutflo:audit-kubernetes` | Kubernetes security and configuration: Pod Security Admission, RBAC rules, network policies, resource limits, cluster exposure |
 | `/scoutflo:audit-alertmanager` | Audits rule → Alertmanager → receiver configuration and observed dispatch, with separate human-receipt evidence; scores **structural alert noise**: flapping, long-firing rules, debounce, grouping, inhibition, duplicate delivery and resolve traffic |
 | `/scoutflo:audit-digitalocean` | App Platform, managed databases, uptime checks, alert routing |
 | `/scoutflo:audit-gcp` | Cloud Monitoring, uptime checks, GKE telemetry, logging, load-balancer health |
