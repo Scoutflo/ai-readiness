@@ -168,28 +168,49 @@ done | jq -s '.' > "${RAW_DIR}/eks.json"
 # EKS managed node groups: instance types, capacity type and min/desired/max. Inventory facts that
 # size a replacement estate; never scored. Self-managed groups and Karpenter nodes show up under
 # EC2/ASG instead. Needs eks:ListNodegroups + eks:DescribeNodegroup (covered by eks:Describe*/List*).
-aws_cli eks list-clusters --output json | jq -r '.clusters[]' | while read -r name; do
-  aws_cli eks list-nodegroups --cluster-name "$name" --output json | jq -r '.nodegroups[]?' | while read -r ng; do
-    aws_cli eks describe-nodegroup --cluster-name "$name" --nodegroup-name "$ng" --output json \
-      | jq '.nodegroup | {cluster: .clusterName, name: .nodegroupName, status: .status, capacity_type: .capacityType,
-          instance_types: .instanceTypes, ami_type: .amiType, disk_gib: .diskSize,
-          min: .scalingConfig.minSize, desired: .scalingConfig.desiredSize, max: .scalingConfig.maxSize}'
-  done
-done | jq -s '.' > "${RAW_DIR}/eks-nodegroups.json"
+# A failed read leaves NO eks-nodegroups.json (node groups unknown), never a short or empty list.
+# The subshells matter: zsh runs a pipeline's last stage in this shell, where `exit` would end the run.
+rm -f "${RAW_DIR}/eks-nodegroups.json" "${RAW_DIR}/eks-ng.tmp"
+if NG_CLUSTERS="$(aws_cli eks list-clusters --output json | jq -er '.clusters | join("\n")')" \
+  && printf '%s\n' "$NG_CLUSTERS" | ( while IFS= read -r name; do
+       [ -n "$name" ] || continue
+       ng_names="$(aws_cli eks list-nodegroups --cluster-name "$name" --output json </dev/null | jq -er '.nodegroups | join("\n")')" || exit 1
+       printf '%s\n' "$ng_names" | ( while IFS= read -r ng; do
+         [ -n "$ng" ] || continue
+         out="$(aws_cli eks describe-nodegroup --cluster-name "$name" --nodegroup-name "$ng" --output json </dev/null)" || exit 1
+         printf '%s' "$out" | jq -e '.nodegroup | {cluster: .clusterName, name: .nodegroupName, status: .status, capacity_type: .capacityType,
+             instance_types: .instanceTypes, ami_type: .amiType, disk_gib: .diskSize,
+             min: .scalingConfig.minSize, desired: .scalingConfig.desiredSize, max: .scalingConfig.maxSize}' || exit 1
+       done ) || exit 1
+     done ) > "${RAW_DIR}/eks-ng.tmp"; then
+  jq -s '.' "${RAW_DIR}/eks-ng.tmp" > "${RAW_DIR}/eks-nodegroups.json"
+else
+  echo "unknown: EKS node groups not readable" >&2
+fi
+rm -f "${RAW_DIR}/eks-ng.tmp"
 # Self-hosted datastore declaration (a coverage declaration, NOT a check): EC2 instances that look like
 # a database/queue host by an ingress port in a security group they use, or by their Name tag. Port and
 # name heuristics find CANDIDATES; they never confirm the software, and absence is "none detected".
-aws_cli ec2 describe-security-groups --output json \
-  | jq '[.SecurityGroups[] | select([.IpPermissions[]? | (.FromPort // 0)]
-      | any(. as $p | [1433,2181,3306,5432,6379,9092,9200,27017] | index($p))) | .GroupId]' > "${RAW_DIR}/datastore-sg-ids.json"
-aws_cli ec2 describe-instances --output json \
-  | jq --slurpfile sg "${RAW_DIR}/datastore-sg-ids.json" '[.Reservations[].Instances[]
+# ec2-datastore-status.txt is the declaration: present, none detected, or unknown (a read failed).
+rm -f "${RAW_DIR}/datastore-sg-ids.json" "${RAW_DIR}/ec2-datastore-candidates.json"
+echo unknown > "${RAW_DIR}/ec2-datastore-status.txt"
+if SG_RAW="$(aws_cli ec2 describe-security-groups --output json)" \
+  && EC2_RAW="$(aws_cli ec2 describe-instances --output json)" \
+  && printf '%s' "$SG_RAW" | jq -e '[.SecurityGroups[] | select(any(.IpPermissions[]?;
+       .FromPort != null and (. as $r | [1433,2181,3306,5432,6379,9092,9200,27017]
+       | any(. >= $r.FromPort and . <= ($r.ToPort // $r.FromPort))))) | .GroupId]' > "${RAW_DIR}/datastore-sg-ids.json" \
+  && printf '%s' "$EC2_RAW" | jq -e --slurpfile sg "${RAW_DIR}/datastore-sg-ids.json" '[.Reservations[].Instances[]
       | select(.State.Name == "running")
       | (((.Tags // []) | map(select(.Key == "Name")) | .[0].Value) // "") as $n
       | {id: .InstanceId, name: $n,
-         via_port: ([.SecurityGroups[].GroupId] | any(. as $g | $sg[0] | index($g))),
+         via_port: ([.SecurityGroups[]?.GroupId] | any(. as $g | $sg[0] | index($g))),
          via_name: ($n | test("mongo|redis|kafka|zookeeper|postgres|mysql|elastic|opensearch|clickhouse"; "i"))}
-      | select(.via_port or .via_name)]' > "${RAW_DIR}/ec2-datastore-candidates.json"
+      | select(.via_port or .via_name)]' > "${RAW_DIR}/ec2-datastore-candidates.json"; then
+  jq -r 'if length > 0 then "present" else "none detected" end' "${RAW_DIR}/ec2-datastore-candidates.json" > "${RAW_DIR}/ec2-datastore-status.txt"
+else
+  rm -f "${RAW_DIR}/ec2-datastore-candidates.json"
+  echo "unknown: self-hosted datastore candidates not readable" >&2
+fi
 aws_cli lambda list-functions --output json \
   | jq '[.Functions[] | {name: .FunctionName, timeout: .Timeout, reserved_concurrency: (.ReservedConcurrentExecutions // null)}]' > "${RAW_DIR}/lambda.json"
 

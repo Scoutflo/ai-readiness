@@ -655,22 +655,32 @@ aws_cli ec2 describe-volumes --filters 'Name=volume-type,Values=gp2' --output js
 # never read it as "no lifecycle", or one missing permission flags every bucket in the account.
 START=$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-3d +%Y-%m-%dT%H:%M:%SZ)
 END=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-for b in $(aws_cli s3api list-buckets --output json | jq -r '.Buckets[].Name'); do
-  if out=$(aws_cli s3api get-bucket-lifecycle-configuration --bucket "$b" --output json 2>&1); then
+BUCKETS=$(aws_cli s3api list-buckets --output json | jq -er '.Buckets | map(.Name) | join("\n")') \
+  || { echo "unknown: bucket list not readable — COST-AWS-021 not assessed"; BUCKETS=""; }
+printf '%s\n' "$BUCKETS" | while IFS= read -r b; do
+  [ -n "$b" ] || continue
+  if out=$(aws_cli s3api get-bucket-lifecycle-configuration --bucket "$b" --output json 2>&1 </dev/null); then
     continue                                   # has a lifecycle configuration — not a candidate
   elif printf '%s' "$out" | grep -q 'NoSuchLifecycleConfiguration'; then
     echo "no lifecycle: $b (COST-AWS-021 candidate — confirm aged Standard objects before flagging)"
     # Size facts for the candidate (presence facts, no dollar): CloudWatch daily storage metrics,
-    # published in the BUCKET's own region. A bucket with no datapoints yet reports "unknown".
-    loc=$(aws_cli s3api get-bucket-location --bucket "$b" --output json 2>/dev/null | jq -r '.LocationConstraint // "us-east-1"')
-    for m in "BucketSizeBytes StandardStorage" "NumberOfObjects AllStorageTypes"; do
-      set -- $m
-      v=$(aws --region "$loc" ${AWS_PROFILE_CFG:+--profile "$AWS_PROFILE_CFG"} cloudwatch get-metric-statistics \
-            --namespace AWS/S3 --metric-name "$1" \
-            --dimensions "Name=BucketName,Value=$b" "Name=StorageType,Value=$2" \
-            --start-time "$START" --end-time "$END" --period 86400 --statistics Average \
-            --query 'sort_by(Datapoints,&Timestamp)[-1].Average' --output text 2>/dev/null || true)
-      echo "  $b $1 ($2): ${v:-unknown}"
+    # published in the BUCKET's own region. An unread region or no datapoint reports "unknown".
+    loc=$(aws_cli s3api get-bucket-location --bucket "$b" --output json 2>/dev/null </dev/null \
+          | jq -er '.LocationConstraint // "us-east-1" | if . == "EU" then "eu-west-1" else . end') || loc=""
+    for m in BucketSizeBytes:StandardStorage NumberOfObjects:AllStorageTypes; do
+      metric=${m%:*}; storage=${m#*:}
+      v=""
+      if [ -n "$loc" ]; then
+        # Same profile as aws_cli, but the bucket's region.
+        v=$(if [ -n "$AWS_PROFILE_CFG" ]; then set -- --profile "$AWS_PROFILE_CFG"; else set --; fi
+            aws "$@" --region "$loc" cloudwatch get-metric-statistics \
+              --namespace AWS/S3 --metric-name "$metric" \
+              --dimensions "Name=BucketName,Value=$b" "Name=StorageType,Value=$storage" \
+              --start-time "$START" --end-time "$END" --period 86400 --statistics Average \
+              --query 'sort_by(Datapoints,&Timestamp)[-1].Average' --output text 2>/dev/null </dev/null) || v=""
+      fi
+      case "$v" in ''|None) v=unknown ;; esac
+      echo "  $b $metric ($storage): $v"
     done
   else
     echo "unknown: $b lifecycle not readable (permission or region) — COST-AWS-021 excluded for this bucket, not a finding"
