@@ -101,6 +101,11 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
+**0.1.252** fixes three audit checks that gave wrong results. The Zenduty audit
+now reads every page of triggered incidents, the ELK audit no longer flags every
+rule without a summary action as noisy, and the AWS audit reports an alarm whose
+notification topic has no subscribers.
+
 **0.1.251** makes `/scoutflo:checkpoint` save the scope you actually chose.
 Service names with quotes or backslashes now save correctly instead of silently
 falling back to auditing everything, choosing `all` clears the saved scope
