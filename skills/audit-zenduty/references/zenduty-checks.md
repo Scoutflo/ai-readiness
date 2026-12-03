@@ -512,16 +512,39 @@ AGING_HOURS="4"   # example, tune to your paging SLA
 # CAPTURE CHANGE (required): retain per-incident service/service_ids AND sla_object — the old shape
 # (unacked count + oldest only) discarded both, so ZD-030 could not join an aging incident to its
 # service's escalation policy and ZD-031 could not read the service's own SLA. Keep them:
-curl -fsS --max-time 30 -H "$AUTH" -H "Content-Type: application/json" \
-  -X POST "${ZD_API}/incidents/filter/" \
-  -d '{"status":1,"all_teams":1}' \
-  | jq '(.results // .) as $inc
-      | {unacked: ($inc | length),
+# The response is PAGED ({count, next, previous, results}; count can be null), so follow `next` to
+# the end. Reading one page undercounts. A failed page stops the check: never report a partial total.
+ZD_URL="${ZD_API}/incidents/filter/"
+ZD_ALL=""
+ZD_PAGES=0
+ZD_BLOCKED=""   # a failure blocks ZD-030 only; the analytics read below still runs
+ZD_MAX_PAGES=100   # example, tune it; hitting the cap sets complete:false
+while [ -z "$ZD_BLOCKED" ] && [ -n "$ZD_URL" ] && [ "$ZD_PAGES" -lt "$ZD_MAX_PAGES" ]; do
+  ZD_PAGE="$(curl -fsS --max-time 30 -H "$AUTH" -H "Content-Type: application/json" \
+    -X POST "$ZD_URL" -d '{"status":1,"all_teams":1}')" || { ZD_BLOCKED="incident page $((ZD_PAGES+1)) failed"; break; }
+  ZD_ROWS="$(printf '%s' "$ZD_PAGE" | jq -ce 'if type=="array" then . elif (.results|type)=="array" then .results else error("no results array") end')" || { ZD_BLOCKED="unexpected incident response"; break; }
+  ZD_ALL="${ZD_ALL}${ZD_ROWS}
+"
+  ZD_URL="$(printf '%s' "$ZD_PAGE" | jq -r 'if type=="object" then (.next // "") else "" end' | sed 's|^http://|https://|')"
+  ZD_PAGES=$((ZD_PAGES+1))
+  case "$ZD_URL" in
+    "") ;;
+    "${ZD_API}/"*) sleep 2 ;;   # incident class is 30/min
+    *) ZD_BLOCKED="next page points outside ${ZD_API}; token not sent" ;;
+  esac
+done
+ZD_COMPLETE=true; [ -z "$ZD_URL" ] || ZD_COMPLETE=false
+if [ -n "$ZD_BLOCKED" ]; then echo "ZD-030 blocked: ${ZD_BLOCKED}"; else
+printf '%s' "$ZD_ALL" | jq -s --argjson complete "$ZD_COMPLETE" 'add // []
+      | . as $inc
+      | {unacked: ($inc | length), complete: $complete,
          oldest: ($inc | map(.creation_date) | min // null),
          incidents: [$inc[] | {incident_number, creation_date, acknowledged_date,
-             service: (.service.name // .service // null),
-             service_id: (.service.unique_id // (.service_ids[0]?) // null),
+             service: (.service.name? // .service // null),
+             service_id: (.service.unique_id? // (.service_ids[0]?) // null),
              sla_object}]}'
+fi
+# complete:false means the page cap was hit: report the count as "at least N", never as the total.
 # To scope to specific services, add "service_ids":["<sid>",...] to the filter body (still a read).
 # Every triggered incident older than AGING_HOURS (now - creation_date) is a page nobody took
 # (ZD-030 high). acknowledged_date null confirms it was never acked.
