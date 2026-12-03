@@ -108,7 +108,8 @@ groups are now captured. If your audit role predates this release, check the
 [AWS read-only policy](skills/connect/references/providers.md) for the added
 `ecs`/`eks` List and S3 read actions. `/scoutflo:checkpoint` also treats `ALL`
 or `all,` as "audit everything". The new AWS reads are not yet proven against a
-live account.
+live account. The checkpoint fix was contributed by
+[@milkandvodka](https://github.com/milkandvodka).
 
 **0.1.252** fixes three audit checks that gave wrong results. The Zenduty audit
 now reads every page of triggered incidents, the ELK audit no longer flags every

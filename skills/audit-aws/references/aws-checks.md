@@ -171,10 +171,13 @@ done | jq -s '.' > "${RAW_DIR}/eks.json"
 # A failed read leaves NO eks-nodegroups.json (node groups unknown), never a short or empty list.
 # The subshells matter: zsh runs a pipeline's last stage in this shell, where `exit` would end the run.
 rm -f "${RAW_DIR}/eks-nodegroups.json" "${RAW_DIR}/eks-ng.tmp"
-if NG_CLUSTERS="$(aws_cli eks list-clusters --output json | jq -er '.clusters | join("\n")')" \
+# Capture, then parse: jq 1.6 exits 0 on empty input, so a pipe would hide a denied read.
+if raw="$(aws_cli eks list-clusters --output json)" \
+  && NG_CLUSTERS="$(printf '%s' "$raw" | jq -er '.clusters | join("\n")')" \
   && printf '%s\n' "$NG_CLUSTERS" | ( while IFS= read -r name; do
        [ -n "$name" ] || continue
-       ng_names="$(aws_cli eks list-nodegroups --cluster-name "$name" --output json </dev/null | jq -er '.nodegroups | join("\n")')" || exit 1
+       raw="$(aws_cli eks list-nodegroups --cluster-name "$name" --output json </dev/null)" || exit 1
+       ng_names="$(printf '%s' "$raw" | jq -er '.nodegroups | join("\n")')" || exit 1
        printf '%s\n' "$ng_names" | ( while IFS= read -r ng; do
          [ -n "$ng" ] || continue
          out="$(aws_cli eks describe-nodegroup --cluster-name "$name" --nodegroup-name "$ng" --output json </dev/null)" || exit 1

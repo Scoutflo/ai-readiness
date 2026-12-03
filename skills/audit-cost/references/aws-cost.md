@@ -655,7 +655,9 @@ aws_cli ec2 describe-volumes --filters 'Name=volume-type,Values=gp2' --output js
 # never read it as "no lifecycle", or one missing permission flags every bucket in the account.
 START=$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-3d +%Y-%m-%dT%H:%M:%SZ)
 END=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-BUCKETS=$(aws_cli s3api list-buckets --output json | jq -er '.Buckets | map(.Name) | join("\n")') \
+# Capture, then parse: jq 1.6 exits 0 on empty input, so a pipe would hide a denied read.
+BUCKETS=$(raw=$(aws_cli s3api list-buckets --output json) \
+    && printf '%s' "$raw" | jq -er '.Buckets | map(.Name) | join("\n")') \
   || { echo "unknown: bucket list not readable — COST-AWS-021 not assessed"; BUCKETS=""; }
 printf '%s\n' "$BUCKETS" | while IFS= read -r b; do
   [ -n "$b" ] || continue
@@ -688,7 +690,7 @@ printf '%s\n' "$BUCKETS" | while IFS= read -r b; do
 done
 ```
 
-**Expected & failure meaning.** COST-AWS-020: compare each snapshot's `StartTime`/`SnapshotCreateTime` against the team's **own stated** retention policy from business context — if none is stated, say so in the finding rather than pick a number for them; a snapshot far older than the stated policy is the finding, no dollar. COST-AWS-022: every `gp2` volume is a migration candidate — list them by ID/size (if Compute Optimizer COST-AWS-005 attached a native $ for the same volume, cross-reference it; the family check itself carries no dollar). COST-AWS-021: a bucket whose lifecycle read returns anything other than `NoSuchLifecycleConfiguration` is `unknown` for that bucket and excluded — it is never counted as "no lifecycle". For a genuine candidate, record the bucket's `BucketSizeBytes` and `NumberOfObjects` (from the block above) in the finding's evidence as presence facts — no dollar figure, `unknown` when CloudWatch has no datapoint yet; the same figures size a bulk data transfer. A bucket with no lifecycle config is a candidate **only** when a follow-up size check (`s3api list-objects-v2` sampled, or S3 Storage Lens if enabled) shows aged objects still in `STANDARD`; a lifecycle-free short-lived staging bucket is not a finding.
+**Expected & failure meaning.** COST-AWS-020: compare each snapshot's `StartTime`/`SnapshotCreateTime` against the team's **own stated** retention policy from business context — if none is stated, say so in the finding rather than pick a number for them; a snapshot far older than the stated policy is the finding, no dollar. COST-AWS-022: every `gp2` volume is a migration candidate — list them by ID/size (if Compute Optimizer COST-AWS-005 attached a native $ for the same volume, cross-reference it; the family check itself carries no dollar). COST-AWS-021: a bucket whose lifecycle read returns anything other than `NoSuchLifecycleConfiguration` is `unknown` for that bucket and excluded — it is never counted as "no lifecycle". For a genuine candidate, record the bucket's `BucketSizeBytes` and `NumberOfObjects` (from the block above) in the finding's evidence as presence facts — no dollar figure, `unknown` when CloudWatch has no datapoint yet; for a bulk data transfer, note that the byte figure covers Standard storage only (other classes are not counted), while the object count covers all classes. A bucket with no lifecycle config is a candidate **only** when a follow-up size check (`s3api list-objects-v2` sampled, or S3 Storage Lens if enabled) shows aged objects still in `STANDARD`; a lifecycle-free short-lived staging bucket is not a finding.
 
 ## 14. Previous-generation families and idle NAT gateways (COST-AWS-023, 024)
 
