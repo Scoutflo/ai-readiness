@@ -71,7 +71,7 @@ SCOUTFLO_ENV="${SCOUTFLO_ENV_FILE:-}"; [ -n "$SCOUTFLO_ENV" ] || { if [ -f "./.s
 _SF_CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$_SF_CFG" ] || for _sf_c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_sf_c" ] && { _SF_CFG="$_sf_c"; break; }; done
 _SF_TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"
 if [ "$(sh "$_SF_TT" "$_SF_CFG" elk kind 2>/dev/null || true)" = seq ]; then _sf_i=0; while [ "$_sf_i" -lt "$(sh "$_SF_TT" "$_SF_CFG" elk count 2>/dev/null || echo 0)" ]; do [ -z "$(sh "$_SF_TT" "$_SF_CFG" elk get "$_sf_i" token_env 2>/dev/null || true)" ] || { echo "elk in ${_SF_CFG} is a list of targets that each name their own token_env, and this step reads KIBANA_API_KEY by its default name, so it cannot tell which target's value to use. It stops instead of guessing: give that target a config of its own where elk is a single block, and run with SCOUTFLO_CONFIG set to that file (and SCOUTFLO_AUDIT_DIR to its own folder)."; exit 1; }; _sf_i=$((_sf_i+1)); done; fi
-_sf_tv="$(sh "$_SF_TT" "$_SF_CFG" elk get 0 token_env 2>/dev/null || true)"; if [ -n "$_sf_tv" ] && [ "$(sh "$_SF_TT" "$_SF_CFG" elk kind 2>/dev/null || true)" != seq ]; then _sf_v="$(sh -c '( [ -f "$1" ] && . "$1" >/dev/null 2>&1; printenv -- "$2" ) 2>/dev/null || printenv -- "$2"' _ "$SCOUTFLO_ENV" "$_sf_tv" 2>/dev/null || true)"; if [ -n "$_sf_v" ]; then KIBANA_API_KEY="$_sf_v"; export KIBANA_API_KEY; else unset KIBANA_API_KEY; echo "note: ${_sf_tv} (named by elk.token_env) is not set in the secret store or the shell" >&2; fi; fi
+_sf_tv="$(sh "$_SF_TT" "$_SF_CFG" elk get 0 token_env 2>/dev/null || true)"; [ -n "$_sf_tv" ] || _sf_tv=KIBANA_API_KEY; if [ -n "$_sf_tv" ] && [ "$(sh "$_SF_TT" "$_SF_CFG" elk kind 2>/dev/null || true)" != seq ]; then _sf_v="$(sh -c '( [ -f "$1" ] && . "$1" >/dev/null 2>&1; printenv -- "$2" ) 2>/dev/null || printenv -- "$2"' _ "$SCOUTFLO_ENV" "$_sf_tv" 2>/dev/null || true)"; if [ -n "$_sf_v" ]; then KIBANA_API_KEY="$_sf_v"; export KIBANA_API_KEY; else unset KIBANA_API_KEY; echo "note: ${_sf_tv} (named by elk.token_env) is not set in the secret store or the shell" >&2; fi; fi
 KIBANA_URL="https://kibana.example.com"   # elk.kibana_url for this target
 ELK_SPACES=""                             # optional elk.spaces; JSON array or comma-separated IDs
 : "${KIBANA_API_KEY:?resolve the variable named by elk.token_env; never print it}"
@@ -311,18 +311,19 @@ set -eu
 RUN_DATE="$(date -u +%Y-%m-%d)"
 RAW_DIR="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/elk/${RUN_DATE}/raw"
 SPACE="default"; sdir="${RAW_DIR}/spaces/${SPACE}"   # per-space; loop over spaces.txt in the real run
-STALE_SECONDS="3600"   # example, tune to your rules' schedule.interval (default flags > 1h since last run)
+STALE_SECONDS="3600"   # example floor, tune it: a rule is stale past this AND past 3x its own interval
 
 # last_execution_date is ISO8601 WITH milliseconds (…Thh:mm:ss.123Z); jq fromdateiso8601
 # rejects fractional seconds, so strip them before parsing — WITHOUT this the command aborts
 # on real Kibana output.
 jq -r --argjson now "$(date -u +%s)" --argjson stale "$STALE_SECONDS" \
-  '[.rules[]
+  'def secs: ((. // "") | capture("^(?<n>[0-9]+)(?<u>[smhd])$") | (.n|tonumber) * ({s:1,m:60,h:3600,d:86400}[.u])) // 0;
+  [.rules[]
     | select(.enabled == true)
     | select(.last_execution_date != null)
     | {id, name, status: .execution_status, last: .last_execution_date, interval: .schedule_interval,
        age_s: ($now - ((.last_execution_date | sub("\\.[0-9]+Z$"; "Z")) | fromdateiso8601))}
-    | select(.age_s > $stale)]' "${sdir}/rules.json"
+    | select(.age_s > ([$stale, 3 * (.interval | secs)] | max))]' "${sdir}/rules.json"
 # Expect: []. A hit is an enabled, non-errored rule the scheduler has stopped running.
 # Blast radius: the NAMED critical-service rules whose last execution is far older than their
 # interval — "checkout-latency (interval 1m) last executed 4h ago: the scheduler is not running
@@ -463,7 +464,7 @@ SCOUTFLO_ENV="${SCOUTFLO_ENV_FILE:-}"; [ -n "$SCOUTFLO_ENV" ] || { if [ -f "./.s
 _SF_CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$_SF_CFG" ] || for _sf_c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_sf_c" ] && { _SF_CFG="$_sf_c"; break; }; done
 _SF_TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"
 if [ "$(sh "$_SF_TT" "$_SF_CFG" elk kind 2>/dev/null || true)" = seq ]; then _sf_i=0; while [ "$_sf_i" -lt "$(sh "$_SF_TT" "$_SF_CFG" elk count 2>/dev/null || echo 0)" ]; do [ -z "$(sh "$_SF_TT" "$_SF_CFG" elk get "$_sf_i" token_env 2>/dev/null || true)" ] || { echo "elk in ${_SF_CFG} is a list of targets that each name their own token_env, and this step reads KIBANA_API_KEY by its default name, so it cannot tell which target's value to use. It stops instead of guessing: give that target a config of its own where elk is a single block, and run with SCOUTFLO_CONFIG set to that file (and SCOUTFLO_AUDIT_DIR to its own folder)."; exit 1; }; _sf_i=$((_sf_i+1)); done; fi
-_sf_tv="$(sh "$_SF_TT" "$_SF_CFG" elk get 0 token_env 2>/dev/null || true)"; if [ -n "$_sf_tv" ] && [ "$(sh "$_SF_TT" "$_SF_CFG" elk kind 2>/dev/null || true)" != seq ]; then _sf_v="$(sh -c '( [ -f "$1" ] && . "$1" >/dev/null 2>&1; printenv -- "$2" ) 2>/dev/null || printenv -- "$2"' _ "$SCOUTFLO_ENV" "$_sf_tv" 2>/dev/null || true)"; if [ -n "$_sf_v" ]; then KIBANA_API_KEY="$_sf_v"; export KIBANA_API_KEY; else unset KIBANA_API_KEY; echo "note: ${_sf_tv} (named by elk.token_env) is not set in the secret store or the shell" >&2; fi; fi
+_sf_tv="$(sh "$_SF_TT" "$_SF_CFG" elk get 0 token_env 2>/dev/null || true)"; [ -n "$_sf_tv" ] || _sf_tv=KIBANA_API_KEY; if [ -n "$_sf_tv" ] && [ "$(sh "$_SF_TT" "$_SF_CFG" elk kind 2>/dev/null || true)" != seq ]; then _sf_v="$(sh -c '( [ -f "$1" ] && . "$1" >/dev/null 2>&1; printenv -- "$2" ) 2>/dev/null || printenv -- "$2"' _ "$SCOUTFLO_ENV" "$_sf_tv" 2>/dev/null || true)"; if [ -n "$_sf_v" ]; then KIBANA_API_KEY="$_sf_v"; export KIBANA_API_KEY; else unset KIBANA_API_KEY; echo "note: ${_sf_tv} (named by elk.token_env) is not set in the secret store or the shell" >&2; fi; fi
 RUN_DATE="$(date -u +%Y-%m-%d)"
 RAW_DIR="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/elk/${RUN_DATE}/raw"
 KIBANA_URL="https://kibana.example.com"   # elk.kibana_url
@@ -529,7 +530,7 @@ SCOUTFLO_ENV="${SCOUTFLO_ENV_FILE:-}"; [ -n "$SCOUTFLO_ENV" ] || { if [ -f "./.s
 _SF_CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$_SF_CFG" ] || for _sf_c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_sf_c" ] && { _SF_CFG="$_sf_c"; break; }; done
 _SF_TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"
 if [ "$(sh "$_SF_TT" "$_SF_CFG" elk kind 2>/dev/null || true)" = seq ]; then _sf_i=0; while [ "$_sf_i" -lt "$(sh "$_SF_TT" "$_SF_CFG" elk count 2>/dev/null || echo 0)" ]; do [ -z "$(sh "$_SF_TT" "$_SF_CFG" elk get "$_sf_i" token_env 2>/dev/null || true)" ] || { echo "elk in ${_SF_CFG} is a list of targets that each name their own token_env, and this step reads KIBANA_API_KEY by its default name, so it cannot tell which target's value to use. It stops instead of guessing: give that target a config of its own where elk is a single block, and run with SCOUTFLO_CONFIG set to that file (and SCOUTFLO_AUDIT_DIR to its own folder)."; exit 1; }; _sf_i=$((_sf_i+1)); done; fi
-_sf_tv="$(sh "$_SF_TT" "$_SF_CFG" elk get 0 token_env 2>/dev/null || true)"; if [ -n "$_sf_tv" ] && [ "$(sh "$_SF_TT" "$_SF_CFG" elk kind 2>/dev/null || true)" != seq ]; then _sf_v="$(sh -c '( [ -f "$1" ] && . "$1" >/dev/null 2>&1; printenv -- "$2" ) 2>/dev/null || printenv -- "$2"' _ "$SCOUTFLO_ENV" "$_sf_tv" 2>/dev/null || true)"; if [ -n "$_sf_v" ]; then KIBANA_API_KEY="$_sf_v"; export KIBANA_API_KEY; else unset KIBANA_API_KEY; echo "note: ${_sf_tv} (named by elk.token_env) is not set in the secret store or the shell" >&2; fi; fi
+_sf_tv="$(sh "$_SF_TT" "$_SF_CFG" elk get 0 token_env 2>/dev/null || true)"; [ -n "$_sf_tv" ] || _sf_tv=KIBANA_API_KEY; if [ -n "$_sf_tv" ] && [ "$(sh "$_SF_TT" "$_SF_CFG" elk kind 2>/dev/null || true)" != seq ]; then _sf_v="$(sh -c '( [ -f "$1" ] && . "$1" >/dev/null 2>&1; printenv -- "$2" ) 2>/dev/null || printenv -- "$2"' _ "$SCOUTFLO_ENV" "$_sf_tv" 2>/dev/null || true)"; if [ -n "$_sf_v" ]; then KIBANA_API_KEY="$_sf_v"; export KIBANA_API_KEY; else unset KIBANA_API_KEY; echo "note: ${_sf_tv} (named by elk.token_env) is not set in the secret store or the shell" >&2; fi; fi
 RUN_DATE="$(date -u +%Y-%m-%d)"
 RAW_DIR="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/elk/${RUN_DATE}/raw"
 SPACE="default"; sdir="${RAW_DIR}/spaces/${SPACE}"

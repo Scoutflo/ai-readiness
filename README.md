@@ -101,7 +101,7 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
-**0.1.253** makes the AWS audits say `unknown` where they could not read: a
+**0.1.254** makes the AWS audits say `unknown` where they could not read: a
 missing S3 permission no longer flags every bucket as having no lifecycle rule,
 and databases you run on your own EC2 hosts are named as not assessed. EKS node
 groups are now captured. If your audit role predates this release, check the
@@ -110,6 +110,12 @@ groups are now captured. If your audit role predates this release, check the
 or `all,` as "audit everything". The new AWS reads are not yet proven against a
 live account. The checkpoint fix was contributed by
 [@milkandvodka](https://github.com/milkandvodka).
+
+**0.1.253** fixes wrong results found in review. A refused AWS inventory read is
+now listed as blocked instead of looking like an empty or healthy account. The
+ELK audit judges a slow rule against its own interval, and the Zenduty audit
+honors `zenduty.teams`, covers the last 30 days and no longer follows a link off
+the Zenduty API.
 
 **0.1.252** fixes three audit checks that gave wrong results. The Zenduty audit
 now reads every page of triggered incidents, the ELK audit no longer flags every

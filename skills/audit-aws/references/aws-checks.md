@@ -93,17 +93,27 @@ RUN_DATE="$(date -u +%Y-%m-%d)"
 RAW_DIR="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/aws/${RUN_DATE}/raw"
 mkdir -p "$RAW_DIR"
 
-aws_cli cloudwatch describe-alarms --output json \
-  | jq '[.MetricAlarms[] | {name: .AlarmName, state: .StateValue, actions: .AlarmActions,
+# A failed read must never look like an empty or healthy account. Each file is removed first and
+# written only when the whole read succeeded; a failed one is listed in blocked-reads.txt.
+: > "${RAW_DIR}/blocked-reads.txt"
+aws_blocked() { echo "${1##*/}" >> "${RAW_DIR}/blocked-reads.txt"; echo "blocked: ${1##*/} (read failed)" >&2; }
+aws_keep() {   # aws_keep <file> <jq filter> <aws arguments...>
+  _f="$1"; _q="$2"; shift 2; rm -f "$_f" "$_f.tmp"
+  if _out="$(aws_cli "$@" --output json)" && printf '%s' "$_out" | jq -e "$_q" > "$_f.tmp"; then mv "$_f.tmp" "$_f"
+  else rm -f "$_f.tmp"; aws_blocked "$_f"; fi
+}
+
+aws_keep "${RAW_DIR}/alarms.json" '[.MetricAlarms[] | {name: .AlarmName, state: .StateValue, actions: .AlarmActions,
       ok_actions: .OKActions, namespace: .Namespace, metric: .MetricName,
       dimensions: [.Dimensions[]? | {name: .Name, value: .Value}],
       description: (.AlarmDescription // ""), state_reason: (.StateReason // ""),
       state_reason_data: (.StateReasonData // ""), state_updated_at: .StateUpdatedTimestamp,
       treat_missing_data: (.TreatMissingData // "missing"), period: .Period,
       evaluation_periods: .EvaluationPeriods, statistic: (.Statistic // .ExtendedStatistic // ""),
-      metrics: (.Metrics // [])}]' > "${RAW_DIR}/alarms.json"
-aws_cli cloudwatch describe-alarms --alarm-types CompositeAlarm --output json \
-  | jq '[.CompositeAlarms[]? | {name: .AlarmName, state: .StateValue, rule: .AlarmRule}]' > "${RAW_DIR}/composite-alarms.json"
+      metrics: (.Metrics // [])}]' \
+  cloudwatch describe-alarms
+aws_keep "${RAW_DIR}/composite-alarms.json" '[.CompositeAlarms[]? | {name: .AlarmName, state: .StateValue, rule: .AlarmRule}]' \
+  cloudwatch describe-alarms --alarm-types CompositeAlarm
 
 # A failed SNS read must never look like "no subscribers", and must not stop the other inventory.
 # Old results are removed first; a missing file later means AWS-011 is blocked.
@@ -128,43 +138,55 @@ else
   echo "AWS-011 blocked: SNS topic read failed" >&2
 fi
 
-aws_cli ec2 describe-instances --filters 'Name=instance-state-name,Values=running' --output json \
-  | jq '[.Reservations[].Instances[] | {id: .InstanceId, type: .InstanceType, tags: (.Tags // [])}]' > "${RAW_DIR}/ec2.json"
-aws_cli autoscaling describe-auto-scaling-groups --output json \
-  | jq '[.AutoScalingGroups[] | {name: .AutoScalingGroupName, health_check_type: .HealthCheckType,
-      grace_period: .HealthCheckGracePeriod, desired: .DesiredCapacity}]' > "${RAW_DIR}/asgs.json"
-aws_cli rds describe-db-instances --output json \
-  | jq '[.DBInstances[] | {id: .DBInstanceIdentifier, engine: .Engine,
+aws_keep "${RAW_DIR}/ec2.json" '[.Reservations[].Instances[] | {id: .InstanceId, type: .InstanceType, tags: (.Tags // [])}]' \
+  ec2 describe-instances --filters 'Name=instance-state-name,Values=running'
+aws_keep "${RAW_DIR}/asgs.json" '[.AutoScalingGroups[] | {name: .AutoScalingGroupName, health_check_type: .HealthCheckType,
+      grace_period: .HealthCheckGracePeriod, desired: .DesiredCapacity}]' \
+  autoscaling describe-auto-scaling-groups
+aws_keep "${RAW_DIR}/rds.json" '[.DBInstances[] | {id: .DBInstanceIdentifier, engine: .Engine,
       cluster_id: (.DBClusterIdentifier // null), availability_zone: .AvailabilityZone, multi_az: .MultiAZ,
       backup_retention_days: .BackupRetentionPeriod, storage_autoscaling: (.MaxAllocatedStorage != null),
-      is_replica: (.ReadReplicaSourceDBInstanceIdentifier != null), status: .DBInstanceStatus}]' > "${RAW_DIR}/rds.json"
-aws_cli rds describe-db-clusters --output json \
-  | jq '[.DBClusters[] | {id: .DBClusterIdentifier, engine: .Engine, engine_mode: (.EngineMode // "provisioned"),
+      is_replica: (.ReadReplicaSourceDBInstanceIdentifier != null), status: .DBInstanceStatus}]' \
+  rds describe-db-instances
+aws_keep "${RAW_DIR}/rds-clusters.json" '[.DBClusters[] | {id: .DBClusterIdentifier, engine: .Engine, engine_mode: (.EngineMode // "provisioned"),
       status: .Status, backup_retention_days: .BackupRetentionPeriod,
       members: [.DBClusterMembers[]? | {id: .DBInstanceIdentifier, writer: .IsClusterWriter,
-        promotion_tier: .PromotionTier}]}]' > "${RAW_DIR}/rds-clusters.json"
+        promotion_tier: .PromotionTier}]}]' \
+  rds describe-db-clusters
 # docdb describe-* is a façade over the shared RDS control plane and returns ALL RDS-family
 # objects (live-proven: aurora-mysql came back too) — select the docdb engine, or Aurora/RDS
 # objects land in the docdb evidence files and Phase 6 classifies them twice.
-aws_cli docdb describe-db-instances --output json \
-  | jq '[.DBInstances[] | select(.Engine == "docdb") | {id: .DBInstanceIdentifier, engine: .Engine,
+aws_keep "${RAW_DIR}/docdb-instances.json" '[.DBInstances[] | select(.Engine == "docdb") | {id: .DBInstanceIdentifier, engine: .Engine,
       cluster_id: .DBClusterIdentifier, availability_zone: .AvailabilityZone,
-      status: .DBInstanceStatus}]' > "${RAW_DIR}/docdb-instances.json"
-aws_cli docdb describe-db-clusters --output json \
-  | jq '[.DBClusters[] | select(.Engine == "docdb") | {id: .DBClusterIdentifier, engine: .Engine, status: .Status,
+      status: .DBInstanceStatus}]' \
+  docdb describe-db-instances
+aws_keep "${RAW_DIR}/docdb-clusters.json" '[.DBClusters[] | select(.Engine == "docdb") | {id: .DBClusterIdentifier, engine: .Engine, status: .Status,
       backup_retention_days: .BackupRetentionPeriod,
       members: [.DBClusterMembers[]? | {id: .DBInstanceIdentifier, writer: .IsClusterWriter,
-        promotion_tier: .PromotionTier}]}]' > "${RAW_DIR}/docdb-clusters.json"
-aws_cli ecs list-clusters --output json | jq -r '.clusterArns[]' | while read -r c; do
-  aws_cli ecs list-services --cluster "$c" --output json | jq -r '.serviceArns[]?' | while read -r s; do
-    aws_cli ecs describe-services --cluster "$c" --services "$s" --output json \
-      | jq --arg c "$c" '.services[] | {cluster: $c, name: .serviceName, desired: .desiredCount, running: .runningCount}'
+        promotion_tier: .PromotionTier}]}]' \
+  docdb describe-db-clusters
+ecs_read() {
+  _cl="$(aws_cli ecs list-clusters --output json)" || return 1
+  printf '%s' "$_cl" | jq -r '.clusterArns[]' | while read -r c; do
+    _sv="$(aws_cli ecs list-services --cluster "$c" --output json </dev/null)" || exit 1
+    printf '%s' "$_sv" | jq -r '.serviceArns[]?' | while read -r s; do
+      _d="$(aws_cli ecs describe-services --cluster "$c" --services "$s" --output json </dev/null)" || exit 1
+      printf '%s' "$_d" | jq -e --arg c "$c" '.services[] | {cluster: $c, name: .serviceName, desired: .desiredCount, running: .runningCount}' || exit 1
+    done || exit 1
   done
-done | jq -s '.' > "${RAW_DIR}/ecs-services.json"
-aws_cli eks list-clusters --output json | jq -r '.clusters[]' | while read -r name; do
-  aws_cli eks describe-cluster --name "$name" --output json \
-    | jq '.cluster | {name: .name, version: .version, logging: (.logging.clusterLogging // [])}'
-done | jq -s '.' > "${RAW_DIR}/eks.json"
+}
+eks_read() {
+  _cl="$(aws_cli eks list-clusters --output json)" || return 1
+  printf '%s' "$_cl" | jq -r '.clusters[]' | while read -r name; do
+    _d="$(aws_cli eks describe-cluster --name "$name" --output json </dev/null)" || exit 1
+    printf '%s' "$_d" | jq -e '.cluster | {name: .name, version: .version, logging: (.logging.clusterLogging // [])}' || exit 1
+  done
+}
+for kind in ecs eks; do
+  f="${RAW_DIR}/${kind}.json"; [ "$kind" != ecs ] || f="${RAW_DIR}/ecs-services.json"
+  rm -f "$f"
+  if rows="$("${kind}_read")"; then printf '%s' "$rows" | jq -s '.' > "$f"; else aws_blocked "$f"; fi
+done
 # EKS managed node groups: instance types, capacity type and min/desired/max. Inventory facts that
 # size a replacement estate; never scored. Self-managed groups and Karpenter nodes show up under
 # EC2/ASG instead. Needs eks:ListNodegroups + eks:DescribeNodegroup (covered by eks:Describe*/List*).
@@ -188,7 +210,7 @@ if raw="$(aws_cli eks list-clusters --output json)" \
      done ) > "${RAW_DIR}/eks-ng.tmp"; then
   jq -s '.' "${RAW_DIR}/eks-ng.tmp" > "${RAW_DIR}/eks-nodegroups.json"
 else
-  echo "unknown: EKS node groups not readable" >&2
+  aws_blocked "${RAW_DIR}/eks-nodegroups.json"
 fi
 rm -f "${RAW_DIR}/eks-ng.tmp"
 # Self-hosted datastore declaration (a coverage declaration, NOT a check): EC2 instances that look like
@@ -212,31 +234,30 @@ if SG_RAW="$(aws_cli ec2 describe-security-groups --output json)" \
   jq -r 'if length > 0 then "present" else "none detected" end' "${RAW_DIR}/ec2-datastore-candidates.json" > "${RAW_DIR}/ec2-datastore-status.txt"
 else
   rm -f "${RAW_DIR}/ec2-datastore-candidates.json"
-  echo "unknown: self-hosted datastore candidates not readable" >&2
+  aws_blocked "${RAW_DIR}/ec2-datastore-candidates.json"
 fi
-aws_cli lambda list-functions --output json \
-  | jq '[.Functions[] | {name: .FunctionName, timeout: .Timeout, reserved_concurrency: (.ReservedConcurrentExecutions // null)}]' > "${RAW_DIR}/lambda.json"
+aws_keep "${RAW_DIR}/lambda.json" '[.Functions[] | {name: .FunctionName, timeout: .Timeout, reserved_concurrency: (.ReservedConcurrentExecutions // null)}]' \
+  lambda list-functions
 
-aws_cli route53 list-health-checks --output json \
-  | jq '[.HealthChecks[] | {id: .Id, target: (.HealthCheckConfig.FullyQualifiedDomainName // .HealthCheckConfig.IPAddress // "unknown")}]' > "${RAW_DIR}/route53-health-checks.json"
-aws_cli route53 list-hosted-zones --output json \
-  | jq '[.HostedZones[] | {id: .Id, name: .Name, private: .Config.PrivateZone}]' > "${RAW_DIR}/route53-hosted-zones.json"
-aws_cli elbv2 describe-target-groups --output json \
-  | jq '[.TargetGroups[] | {arn: .TargetGroupArn, name: .TargetGroupName, health_check_enabled: .HealthCheckEnabled}]' > "${RAW_DIR}/target-groups.json"
+aws_keep "${RAW_DIR}/route53-health-checks.json" '[.HealthChecks[] | {id: .Id, target: (.HealthCheckConfig.FullyQualifiedDomainName // .HealthCheckConfig.IPAddress // "unknown")}]' \
+  route53 list-health-checks
+aws_keep "${RAW_DIR}/route53-hosted-zones.json" '[.HostedZones[] | {id: .Id, name: .Name, private: .Config.PrivateZone}]' \
+  route53 list-hosted-zones
+aws_keep "${RAW_DIR}/target-groups.json" '[.TargetGroups[] | {arn: .TargetGroupArn, name: .TargetGroupName, health_check_enabled: .HealthCheckEnabled}]' \
+  elbv2 describe-target-groups
 
-aws_cli logs describe-log-groups --output json \
-  | jq '[.logGroups[] | {name: .logGroupName, retention_days: (.retentionInDays // null)}]' > "${RAW_DIR}/log-groups.json"
-aws_cli cloudtrail describe-trails --output json \
-  | jq '[.trailList[] | {name: .Name, multi_region: .IsMultiRegionTrail, is_org_trail: .IsOrganizationTrail,
-      log_file_validation: .LogFileValidationEnabled}]' > "${RAW_DIR}/cloudtrail.json"
-aws_cli configservice describe-configuration-recorder-status --output json \
-  | jq '[.ConfigurationRecordersStatus[] | {name: .name, recording: .recording}]' > "${RAW_DIR}/config-recorders.json" \
-  || echo '[]' > "${RAW_DIR}/config-recorders.json"
-aws_cli ec2 describe-flow-logs --output json \
-  | jq '[.FlowLogs[] | {resource_id: .ResourceId, status: .FlowLogStatus}]' > "${RAW_DIR}/flow-logs.json"
+aws_keep "${RAW_DIR}/log-groups.json" '[.logGroups[] | {name: .logGroupName, retention_days: (.retentionInDays // null)}]' \
+  logs describe-log-groups
+aws_keep "${RAW_DIR}/cloudtrail.json" '[.trailList[] | {name: .Name, multi_region: .IsMultiRegionTrail, is_org_trail: .IsOrganizationTrail,
+      log_file_validation: .LogFileValidationEnabled}]' \
+  cloudtrail describe-trails
+aws_keep "${RAW_DIR}/config-recorders.json" '[.ConfigurationRecordersStatus[] | {name: .name, recording: .recording}]' \
+  configservice describe-configuration-recorder-status
+aws_keep "${RAW_DIR}/flow-logs.json" '[.FlowLogs[] | {resource_id: .ResourceId, status: .FlowLogStatus}]' \
+  ec2 describe-flow-logs
 ```
 
-Expected: one JSON file per surface. Keep RDS instances, RDS clusters, DocumentDB instances, and DocumentDB clusters distinct; their fields are not interchangeable. An empty service inventory on an account that genuinely does not use that service is `not-in-scope`, not a failure. Any `AccessDenied` or failed pull is `blocked`; never replace it with `[]` or score it as an empty healthy estate.
+Expected: one JSON file per surface. Keep RDS instances, RDS clusters, DocumentDB instances, and DocumentDB clusters distinct; their fields are not interchangeable. An empty service inventory on an account that genuinely does not use that service is `not-in-scope`, not a failure. Any `AccessDenied` or failed pull is `blocked`; never replace it with `[]` or score it as an empty healthy estate. A failed pull leaves no file and its name in `blocked-reads.txt`: every check that needs a listed or missing file is `blocked`.
 
 ## 5. Alerting coverage and configuration (AWS-001 to AWS-007)
 
@@ -503,9 +524,13 @@ set -eu
 RUN_DATE="$(date -u +%Y-%m-%d)"
 RAW_DIR="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/aws/${RUN_DATE}/raw"
 # AWS-010: alarms with zero actions attached.
-jq -r '.[] | select((.actions // []) | length == 0) | .name' "${RAW_DIR}/alarms.json"
-# AWS-011 needs both SNS reads from the inventory step.
-if [ -f "${RAW_DIR}/sns-topics.json" ] && [ -f "${RAW_DIR}/sns-subscriptions.json" ]; then
+if [ -f "${RAW_DIR}/alarms.json" ]; then
+  jq -r '.[] | select((.actions // []) | length == 0) | .name' "${RAW_DIR}/alarms.json"
+else
+  echo "AWS-010 blocked: alarm read unavailable"
+fi
+# AWS-011 needs the alarm read and both SNS reads from the inventory step.
+if [ -f "${RAW_DIR}/alarms.json" ] && [ -f "${RAW_DIR}/sns-topics.json" ] && [ -f "${RAW_DIR}/sns-subscriptions.json" ]; then
   # Subscriptions whose SubscriptionArn is literally "PendingConfirmation".
   jq -r '.[] | select(.subscription_arn == "PendingConfirmation") | "\(.topic): \(.protocol) subscription unconfirmed"' \
     "${RAW_DIR}/sns-subscriptions.json"
@@ -520,7 +545,7 @@ if [ -f "${RAW_DIR}/sns-topics.json" ] && [ -f "${RAW_DIR}/sns-subscriptions.jso
       elif ([$subs[0][] | select(.topic == $t)] | length) == 0 then "\($t): no subscriptions"
       else empty end' "${RAW_DIR}/alarms.json"
 else
-  echo "AWS-011 blocked: SNS reads unavailable"
+  echo "AWS-011 blocked: alarm or SNS reads unavailable"
 fi
 ```
 

@@ -3,7 +3,7 @@
 set -eu
 doc="$(dirname "$0")/../references/aws-checks.md"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-awk '/^# EKS managed node groups/{p=1} p&&/^aws_cli lambda /{exit} p' "$doc" > "$tmp/block.sh"
+awk '/^# EKS managed node groups/{p=1} p&&/^aws_keep .*lambda\.json/{exit} p' "$doc" > "$tmp/block.sh"
 # jq 1.6 behaviour: -e on empty input exits 0.
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/jq" <<J
@@ -15,6 +15,7 @@ J
 chmod +x "$tmp/bin/jq"
 PATH="$tmp/bin:$PATH"; export PATH
 cat > "$tmp/stub.sh" <<'S'
+aws_blocked() { echo "blocked: ${1##*/}" >&2; }
 aws_cli() {
   [ "${DENY:-}" != "$2" ] || return 1
   case "$2" in

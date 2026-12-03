@@ -249,6 +249,7 @@ else
   TOTAL="$COLLECTED"
   echo "scored_objects_lower_bound=${COLLECTED}; exact total unavailable; dependent checks are blocked"
 fi
+printf '%s\n' "$ZERO_RULES" > "${RAW_DIR}/zero-rules.txt"   # the guardrail below runs in a new shell
 
 # Guided-walkthrough drift check, per report-standard/README.md.
 TARGET_DIR="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/${ELK_SEG}"
@@ -321,6 +322,7 @@ if [ -f "${RAW_DIR}/spaces-discovered.txt" ] && [ -f "${RAW_DIR}/spaces.txt" ]; 
   UNAUDITED="$(comm -23 "${RAW_DIR}/spaces-discovered.txt" "${RAW_DIR}/spaces.txt" | tr '\n' ' ')"
 fi
 UNAUDITED_TRIM="$(printf '%s' "$UNAUDITED" | tr -d '[:space:]')"
+ZERO_RULES="$(cat "${RAW_DIR}/zero-rules.txt" 2>/dev/null || echo unknown)"
 if [ "${ZERO_RULES:-unknown}" = "1" ]; then
   if [ -n "$UNAUDITED_TRIM" ]; then
     # Case A: zero rules in the audited set, but other spaces exist — the rules are likely there.
