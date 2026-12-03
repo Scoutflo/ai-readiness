@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.252
+
+Fix three audit checks that gave wrong results. Zenduty ZD-030 now reads every
+page of triggered incidents instead of only the first, and blocks on a failed
+page. ELK-023 compares the active alert count instead of the whole
+`alerts_count` object, which flagged every rule without a summary action.
+AWS-011 now reports a metric alarm's topic with no subscribers, and a failed SNS
+read is marked blocked while the rest of the inventory continues.
+
 ## 0.1.251
 
 Save the checkpoint scope the user actually chose. Pass service names to jq as

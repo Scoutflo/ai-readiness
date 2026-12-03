@@ -105,10 +105,28 @@ aws_cli cloudwatch describe-alarms --output json \
 aws_cli cloudwatch describe-alarms --alarm-types CompositeAlarm --output json \
   | jq '[.CompositeAlarms[]? | {name: .AlarmName, state: .StateValue, rule: .AlarmRule}]' > "${RAW_DIR}/composite-alarms.json"
 
-aws_cli sns list-topics --output json | jq -r '.Topics[].TopicArn' | while read -r arn; do
-  aws_cli sns list-subscriptions-by-topic --topic-arn "$arn" --output json \
-    | jq --arg arn "$arn" '[.Subscriptions[] | {topic: $arn, protocol: .Protocol, subscription_arn: .SubscriptionArn}]'
-done | jq -s 'add // []' > "${RAW_DIR}/sns-subscriptions.json"
+# A failed SNS read must never look like "no subscribers", and must not stop the other inventory.
+# Old results are removed first; a missing file later means AWS-011 is blocked.
+rm -f "${RAW_DIR}/sns-topics.json" "${RAW_DIR}/sns-subscriptions.json" "${RAW_DIR}/sns-unread.txt" "${RAW_DIR}/sns-subs.tmp"
+if SNS_TOPICS="$(aws_cli sns list-topics --output json)" \
+  && SNS_ARNS="$(printf '%s' "$SNS_TOPICS" | jq -er '.Topics | map(.TopicArn) | join("\n")')"; then
+  : > "${RAW_DIR}/sns-subs.tmp"; : > "${RAW_DIR}/sns-unread.txt"
+  printf '%s\n' "$SNS_ARNS" | while IFS= read -r arn; do
+    [ -n "$arn" ] || continue
+    if out="$(aws_cli sns list-subscriptions-by-topic --topic-arn "$arn" --output json </dev/null)" \
+      && rows="$(printf '%s' "$out" | jq -ce --arg arn "$arn" '[.Subscriptions[] | {topic: $arn, protocol: .Protocol, subscription_arn: .SubscriptionArn}]')"; then
+      printf '%s\n' "$rows" >> "${RAW_DIR}/sns-subs.tmp"
+    else
+      printf '%s\n' "$arn" >> "${RAW_DIR}/sns-unread.txt"
+      echo "AWS-011 blocked for ${arn}: subscription read failed" >&2
+    fi
+  done
+  jq -s 'add // []' "${RAW_DIR}/sns-subs.tmp" > "${RAW_DIR}/sns-subscriptions.json"
+  printf '%s' "$SNS_TOPICS" | jq '[.Topics[].TopicArn]' > "${RAW_DIR}/sns-topics.json"
+  rm -f "${RAW_DIR}/sns-subs.tmp"
+else
+  echo "AWS-011 blocked: SNS topic read failed" >&2
+fi
 
 aws_cli ec2 describe-instances --filters 'Name=instance-state-name,Values=running' --output json \
   | jq '[.Reservations[].Instances[] | {id: .InstanceId, type: .InstanceType, tags: (.Tags // [])}]' > "${RAW_DIR}/ec2.json"
@@ -437,12 +455,27 @@ RUN_DATE="$(date -u +%Y-%m-%d)"
 RAW_DIR="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/aws/${RUN_DATE}/raw"
 # AWS-010: alarms with zero actions attached.
 jq -r '.[] | select((.actions // []) | length == 0) | .name' "${RAW_DIR}/alarms.json"
-# AWS-011: subscriptions whose SubscriptionArn is literally "PendingConfirmation".
-jq -r '.[] | select(.subscription_arn == "PendingConfirmation") | "\(.topic): \(.protocol) subscription unconfirmed"' \
-  "${RAW_DIR}/sns-subscriptions.json"
+# AWS-011 needs both SNS reads from the inventory step.
+if [ -f "${RAW_DIR}/sns-topics.json" ] && [ -f "${RAW_DIR}/sns-subscriptions.json" ]; then
+  # Subscriptions whose SubscriptionArn is literally "PendingConfirmation".
+  jq -r '.[] | select(.subscription_arn == "PendingConfirmation") | "\(.topic): \(.protocol) subscription unconfirmed"' \
+    "${RAW_DIR}/sns-subscriptions.json"
+  # Topics an alarm points at that have NO subscription at all.
+  jq -r --slurpfile subs "${RAW_DIR}/sns-subscriptions.json" --slurpfile topics "${RAW_DIR}/sns-topics.json" \
+    --rawfile unread "${RAW_DIR}/sns-unread.txt" '
+    ($unread | split("\n")) as $failed
+    | [.[] | (.actions // [])[] | select(startswith("arn:") and (split(":")[2] == "sns"))] | unique | .[]
+    | . as $t
+    | if ($topics[0] | index($t)) == null then "\($t): not in this account/region topic list; subscriptions not read"
+      elif ($failed | index($t)) != null then "\($t): subscription read failed; subscriptions not read"
+      elif ([$subs[0][] | select(.topic == $t)] | length) == 0 then "\($t): no subscriptions"
+      else empty end' "${RAW_DIR}/alarms.json"
+else
+  echo "AWS-011 blocked: SNS reads unavailable"
+fi
 ```
 
-Expected: no output from either. Every line from the first is an `AWS-010` finding, critical if the resource is a critical service; every line from the second is an `AWS-011` finding, and the topic behind it cannot deliver to that endpoint until a human clicks confirm. `AWS-012` is a judgment step: read the topic names and subscription endpoints and decide whether critical and warning severities share one topic; one topic named `alerts` receiving every alarm in the account is the finding.
+Expected: no output. A line from the first command is an `AWS-010` finding, critical if the resource is a critical service. Under `AWS-011`, `subscription unconfirmed` is a finding (the topic cannot deliver to that endpoint until a human clicks confirm) and `no subscriptions` is a finding (the alarm publishes to a topic nobody receives). `subscriptions not read` and `AWS-011 blocked` are neither a finding nor a pass: record them as unverified or blocked. `AWS-012` is a judgment step: read the topic names and subscription endpoints and decide whether critical and warning severities share one topic; one topic named `alerts` receiving every alarm in the account is the finding.
 
 `AWS-013`: separate four evidence layers. `AlarmActions` proves wiring; a non-`PendingConfirmation` subscription proves confirmation; CloudWatch action history or SNS delivery metrics prove AWS attempted or accepted transport; only destination-side evidence correlated to the same alarm event proves receipt. Accept a pager incident, chat message, received email, or downstream invocation/delivery log containing the alarm name and matching timestamp or event identifier. A verbal statement without a record, a state transition, or `NumberOfNotificationsDelivered` alone does not prove a human received the page. Without destination-side evidence, AWS-013 stays `partial` and the report says `receipt unproven`.
 

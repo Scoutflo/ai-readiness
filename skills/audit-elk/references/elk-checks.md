@@ -425,9 +425,11 @@ jq '[.rules[] | {id, name, noisy_actions: [.actions[]
 # stays active — repeat-page spam on a stuck alert. onActionGroupChange or a throttle fixes it.
 
 # ELK-023: per-alert fan-out on high-cardinality rules (summary=false on every action)
-jq '[.rules[] | select((.alerts_count // 0) > 10)
+# alerts_count is an OBJECT (last_run.alerts_count: active/new/recovered/ignored), never a number:
+# compare its .active field. Comparing the object itself is always true in jq.
+jq '[.rules[] | select((.alerts_count.active // 0) > 10)
     | select([.actions[] | select(.summary == true)] | length == 0)
-    | {id, name, alerts_count}]' "${sdir}/rules.json"
+    | {id, name, active_alerts: .alerts_count.active}]' "${sdir}/rules.json"
 # A rule producing many alerts with summary=false on all actions fans out one notification
 # per alert instance. HIGH_CARDINALITY (example 10, tune it) is the flag threshold.
 
@@ -597,7 +599,7 @@ For each critical service from `./scoutflo-audits/topology.md`, resolve its rule
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `HIGH_CARDINALITY` | 10 | alerts_count above which per-alert fan-out (no summary) is flagged (ELK-023) |
+| `HIGH_CARDINALITY` | 10 | active alerts (alerts_count.active) above which per-alert fan-out (no summary) is flagged (ELK-023) |
 | `STALE_PROVING_DAYS` | 90 | minimum unedited age before a never-alerted rule is flagged as unproven rather than merely young (ELK-015) |
 
 ## 12. Forbidden commands
