@@ -3,7 +3,7 @@
 set -eu
 doc="$(dirname "$0")/../references/aws-checks.md"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-awk '/^# A failed SNS read/{p=1} p&&/^aws_cli ec2 /{exit} p' "$doc" > "$tmp/read.sh"
+awk '/^# A failed SNS read/{p=1} p&&/^aws_keep .*ec2\.json/{exit} p' "$doc" > "$tmp/read.sh"
 awk '/^## 6\. Alert routing/{s=1} s&&/^RUN_DATE=/{p=1} p&&/^```$/{exit} p' "$doc" > "$tmp/check.sh"
 cat > "$tmp/stub.sh" <<'S'
 aws_cli() {
@@ -36,6 +36,6 @@ for sh_ in $shells; do
   out="$(FAIL_LIST=1 RAW_DIR="$raw" "$sh_" -c 'set -eu; . "$1"; . "$2"; . "$3"' "$sh_" "$tmp/stub.sh" "$tmp/read.sh" "$tmp/after.sh" 2>/dev/null)" || { echo "FAIL: $sh_ list failure aborted"; exit 1; }
   [ "$out" = AFTER ] && [ ! -e "$raw/sns-subscriptions.json" ] || { echo "FAIL: $sh_ list failure left results or stopped"; exit 1; }
   got="$(SCOUTFLO_AUDIT_DIR="$tmp/audits" "$sh_" -c 'set -eu; . "$1"' "$sh_" "$tmp/check.sh")"
-  echo "$got" | grep -qx 'AWS-011 blocked: SNS reads unavailable' || { echo "FAIL: $sh_ blocked not stated: $got"; exit 1; }
+  echo "$got" | grep -qx 'AWS-011 blocked: alarm or SNS reads unavailable' || { echo "FAIL: $sh_ blocked not stated: $got"; exit 1; }
 done
 echo "PASS: AWS-011 reports empty topics, marks failed reads, and keeps inventory running ($shells)"

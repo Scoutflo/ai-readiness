@@ -89,7 +89,19 @@ cut -f1 "${RAW_DIR}/teams-all.tsv" | sort -u > "${RAW_DIR}/teams-discovered.txt"
 # AUDITED = zenduty.teams when set (validate each unique_id against teams-discovered.txt; a
 # configured team the key cannot see is a scope gap, reported `skipped`, never silently dropped),
 # else all discovered. With no zenduty.teams configured, audit all discovered:
-cp "${RAW_DIR}/teams-all.tsv" "${RAW_DIR}/teams.tsv"
+ZD_WANT="$(sh "$_SF_TT" "$_SF_CFG" zenduty get 0 teams | sed 's/[[:space:]]#.*//' | tr '[],' '\n\n\n' | sed "s/^[[:space:]]*-[[:space:]]//; s/[\"' ]//g" | grep . || true)"
+# A teams list this parser cannot read must stop, never silently widen the audit to every team.
+if [ -z "$ZD_WANT" ] && [ -f "$_SF_CFG" ] && awk '/^[^[:space:]#]/{z=/^zenduty:/} z && /^[[:space:]]+teams:/{f=1} END{exit !f}' "$_SF_CFG"; then
+  echo "zenduty.teams is set but could not be read; write it as teams: [id-1, id-2]"; exit 1
+fi
+if [ -n "$ZD_WANT" ]; then
+  printf '%s\n' "$ZD_WANT" | awk -F'\t' 'NR==FNR{w[$1]=1;next} ($1 in w)' - "${RAW_DIR}/teams-all.tsv" > "${RAW_DIR}/teams.tsv"
+  printf '%s\n' "$ZD_WANT" | while IFS= read -r T; do
+    grep -qxF "$T" "${RAW_DIR}/teams-discovered.txt" || echo "configured team ${T}: skipped (not visible to this key)"
+  done
+else
+  cp "${RAW_DIR}/teams-all.tsv" "${RAW_DIR}/teams.tsv"
+fi
 cut -f1 "${RAW_DIR}/teams.tsv" | sort -u > "${RAW_DIR}/teams-audited.txt"
 echo "teams discovered: $(tr '\n' ' ' < "${RAW_DIR}/teams-discovered.txt")"
 echo "teams to audit:"; cat "${RAW_DIR}/teams.tsv"
@@ -333,7 +345,7 @@ done
 # ZD-005 input: disabled integrations.
 cat "${tdir}"/svc-*-integrations.json 2>/dev/null | jq -s 'add | [.[] | select(.is_enabled == false)]'
 # ZD-023 input: deprecated API-Integration ingestion type still present.
-cat "${tdir}"/svc-*-integrations.json 2>/dev/null | jq -s 'add | [.[] | select((.ingestion // "") | test("api"; "i"))]'
+cat "${tdir}"/svc-*-integrations.json 2>/dev/null | jq -s 'add | [.[] | select((.ingestion // "") | test("^api([ _-]?integration)?$"; "i"))]'
 # ZD-011/012/013/014: alert-rule actions. Action names are documented; the numeric action_type
 # is not officially mapped, so read the human action off the rule where possible and describe it.
 # A suppress rule with an always-true / empty condition is ZD-011 high (accidental drop-all).
@@ -477,7 +489,11 @@ i=0
 while [ -n "$NEXT" ] && [ "$NEXT" != "null" ] && [ "$i" -lt 15 ]; do
   PAGE="$(curl -fsS --max-time 30 -H "$AUTH" "$NEXT")"
   printf '%s' "$PAGE" | jq -r '.results[].creation_date' >> "$DATES_FILE"
-  NEXT="$(printf '%s' "$PAGE" | jq -r '.next // "null"')"
+  NEXT="$(printf '%s' "$PAGE" | jq -r '.next // "null"' | sed 's|^http://|https://|')"
+  case "$NEXT" in
+    null|""|"${ZD_API}/"*) ;;
+    *) echo "ZD-025 blocked: next page points outside ${ZD_API}; token not sent"; exit 1 ;;
+  esac
   i=$((i + 1))
 done
 MAXDATE="$(sort "$DATES_FILE" | tail -1)"; rm -f "$DATES_FILE"
@@ -562,10 +578,14 @@ fi
 # drops; confirm oncall_user_count>0 for its EP.
 
 # ZD-031 + ZD-032: MTTA/MTTR from analytics (POST, server-side aggregation, changes nothing).
+# The window ends today; ANALYTICS_DAYS is an example, tune it. Cite from/to in evidence.
+ANALYTICS_DAYS="30"
+ZD_FROM="$(jq -rn --argjson d "$ANALYTICS_DAYS" '(now - $d*86400) | strftime("%Y-%m-%d")')"
+ZD_TO="$(jq -rn 'now | strftime("%Y-%m-%d")')"
 curl -fsS --max-time 30 -H "$AUTH" -H "Content-Type: application/json" \
   -X POST "${ZD_API}/v2/account/analytics/service_analytics/" \
-  -d '{"from_date":"2026-06-25","to_date":"2026-07-25","time_zone":"UTC"}' \
-  | jq '{all: (.all_services // {} | {total_incidents, total_acknowledged, total_resolved,
+  -d "{\"from_date\":\"${ZD_FROM}\",\"to_date\":\"${ZD_TO}\",\"time_zone\":\"UTC\"}" \
+  | jq --arg from "$ZD_FROM" --arg to "$ZD_TO" '{window: {from_date: $from, to_date: $to}, all: (.all_services // {} | {total_incidents, total_acknowledged, total_resolved,
           mtta_seconds, mttr_seconds}),
       per_service: [(.service_records // [])[] | {service: .service.name,
           total_incidents, total_acknowledged, total_resolved, mtta_seconds, mttr_seconds}]}'
@@ -616,7 +636,11 @@ while [ -n "$NEXT" ] && [ "$NEXT" != "null" ] && [ "$i" -lt "$MAX_PAGES" ]; do
   printf '%s' "$PAGE" \
     | jq -c '.results[] | {sid: .service_object.unique_id, status,
         acked: (.acknowledged_date != null), resolved: (.resolved_date != null)}' >> "$OUT"
-  NEXT="$(printf '%s' "$PAGE" | jq -r '.next // "null"')"
+  NEXT="$(printf '%s' "$PAGE" | jq -r '.next // "null"' | sed 's|^http://|https://|')"
+  case "$NEXT" in
+    null|""|"${ZD_API}/"*) ;;
+    *) echo "ZD-033 blocked: next page points outside ${ZD_API}; token not sent"; exit 1 ;;
+  esac
   i=$((i + 1))
 done
 echo "pages pulled: ${i} (capped at ${MAX_PAGES}); incidents read: $(wc -l < "$OUT" | tr -d ' ')"

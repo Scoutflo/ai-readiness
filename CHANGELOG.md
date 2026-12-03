@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.253
+
+Fix wrong results found in review. AWS: a refused inventory read leaves no file,
+is listed as blocked, and no longer looks like an empty or healthy account,
+including for AWS-010 and AWS-011. ELK: a slow rule is judged against its own
+interval, the zero-rules guard works across steps, and later steps load the
+default key variable. Zenduty: ZD-025 and ZD-033 never follow a link off the API
+or over http, analytics covers the last 30 days, `zenduty.teams` restricts the
+audited teams, and ZD-023 no longer matches every name containing "api".
+
 ## 0.1.252
 
 Fix three audit checks that gave wrong results. Zenduty ZD-030 now reads every
