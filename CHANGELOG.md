@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.254
+
+AWS audits say `unknown` where they could not read. A denied or redirected S3
+lifecycle read no longer counts a bucket as "no lifecycle" (`COST-AWS-021`,
+`AWSOPT-009`), and candidate buckets record size and object count as presence
+facts, `unknown` when unread. `audit-aws` records EKS version and managed node
+groups, and declares EC2 hosts that look like self-hosted databases or queues as
+not assessed (present / none detected / unknown), with no score change. A denied
+node group or EC2 read is unknown, never an empty result. The documented AWS
+policies now match the commands; add the `ecs`/`eks` List and the four S3 read
+actions if your audit role lacks them. The node group, datastore and S3 size
+reads are tested with stubbed CLIs and not yet run against a live account.
+
+`/scoutflo:checkpoint` now clears the saved scope for every answer that names no
+service (`all` in any case, stray spaces or commas). Contributed by
+@milkandvodka. A Splunk On-Call test no longer depends on machine speed.
+
 ## 0.1.253
 
 Fix wrong results found in review. AWS: a refused inventory read leaves no file,

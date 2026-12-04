@@ -45,7 +45,7 @@ This audit reads cost-recommendation and inventory surfaces for every **configur
 
 | Provider | Config keys | Cost scope needed (native-dollar checks) | Presence-fact checks need |
 | --- | --- | --- | --- |
-| AWS | `aws.profile`/chain, `aws.region`, `aws.cost_checks` | Compute Optimizer / Cost Explorer / Cost Optimization Hub / Trusted Advisor read | `ec2/elbv2/s3/rds Describe*`/`List*` |
+| AWS | `aws.profile`/chain, `aws.region`, `aws.cost_checks` | Compute Optimizer / Cost Explorer / Cost Optimization Hub / Trusted Advisor read | `ec2/elbv2/s3/rds Describe*`/`List*`, `s3:ListAllMyBuckets`, `s3:GetBucketLocation`, `s3:GetLifecycleConfiguration`, `cloudwatch:GetMetricStatistics` |
 | GCP | `gcp.project`, `gcp.credentials_env`, `gcp.cost_checks`, `gcp.billing_bq_dataset`, `gcp.billing_project` (optional; the project hosting the export dataset when it is not `gcp.project`) | Recommender viewer (`roles/recommender.*Viewer`) + Recommender API enabled. For net spend and GKE per-namespace cost: the Cloud Billing BigQuery export (detailed flavour) + `roles/bigquery.jobUser`/`dataViewer` + the `bq` CLI | `compute.*.list` |
 | Azure | `azure.subscription_id`, `azure.cost_checks` | Cost Management Query (`Cost Management Reader`) + Advisor (`Reader`) — REST `2023-11-01`, 429-backoff (no `az costmanagement query` CLI) | Resource Graph + `az … list/show` |
 | Datadog | `datadog.*`, `datadog.cost_checks` | `usage_read`/`billing_read` | (usage API only; no cheaper fallback) |
