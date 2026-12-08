@@ -90,6 +90,8 @@ Targeting these at `ap-south-2` hits a non-existent endpoint and fails. **Comput
 | COST-AWS-023 | Previous-generation instance families | EC2 `describe-instances` | None (presence fact) |
 | COST-AWS-024 | Idle NAT gateways (zero bytes N days) | EC2 `describe-nat-gateways` + CloudWatch `get-metric-statistics` | None (presence fact) |
 | COST-AWS-025 | Cost-optimization enablement gap (rightsizing is blind) | `compute-optimizer get-enrollment-status` + `cost-optimization-hub list-enrollment-statuses` | None (enablement action) — surfaces not-enrolled as ONE actionable, free-to-fix finding, not just an `excluded` reason on seven other checks |
+| COST-AWS-026 | Billed accounts outside the audited scope | Cost Explorer `get-cost-and-usage` grouped by `LINKED_ACCOUNT` (payer view) or Organizations `list-accounts` | Billed spend per account — reported as **unassessed spend**, never as savings |
+| COST-AWS-027 | Forward bill forecast | Cost Explorer `get-cost-forecast` | Provider forecast — context for the forward view, **not** summed into savings |
 
 ## 4. Doctor-probe dependency (which cost scope each check needs)
 
@@ -128,14 +130,14 @@ The scope split, so a partial block excludes only what it must rather than the w
 | Scope group | Checks that need it | Probe / enrollment | On missing scope |
 | --- | --- | --- | --- |
 | Compute Optimizer enrolled | COST-AWS-001…007 | `compute-optimizer get-enrollment-status` returns `Active` | Those seven report `excluded, reason: "Compute Optimizer not enrolled"` — never a CPU-percent estimate |
-| Cost Explorer (`ce:Get*`) | COST-AWS-008…012, 015 | `ce get-savings-plans-coverage` for a 1-day window succeeds | Those report `excluded, reason: "ce:Get* denied or Cost Explorer not enabled"` |
+| Cost Explorer (`ce:Get*`) | COST-AWS-008…012, 015, 026, 027 | `ce get-savings-plans-coverage` for a 1-day window succeeds | Those report `excluded, reason: "ce:Get* denied or Cost Explorer not enabled"` |
 | Cost Optimization Hub enrolled | COST-AWS-013 | `cost-optimization-hub list-enrollment-statuses` shows `Active` | `excluded, reason: "Cost Optimization Hub not enrolled"` |
 | Trusted Advisor (`support:*`, Business/Enterprise) | COST-AWS-014 | `support describe-trusted-advisor-checks` succeeds | `excluded, reason: "Trusted Advisor requires Business or Enterprise support"` |
 | Plain `Describe*`/`Get*`/`List*` (already in the reliability probe) | COST-AWS-016…024 | covered by the base AWS doctor probe | run even when the cost scopes above are missing — state the split explicitly, never exclude the whole phase for a partial block |
 
 ## 5. Read-only verbs used (the whole surface)
 
-`sts get-caller-identity`; `compute-optimizer get-enrollment-status` / `get-ec2-instance-recommendations` / `get-rds-database-recommendations` / `get-lambda-function-recommendations` / `get-auto-scaling-group-recommendations` / `get-ebs-volume-recommendations` / `get-ecs-service-recommendations` / `get-idle-recommendations`; `ce get-savings-plans-purchase-recommendation` / `get-reservation-purchase-recommendation` / `get-savings-plans-coverage` / `get-reservation-coverage` / `get-savings-plans-utilization` / `get-reservation-utilization` / `get-anomalies` / `get-anomaly-monitors`; `cost-optimization-hub list-enrollment-statuses` / `list-recommendations` / `list-recommendation-summaries`; `support describe-trusted-advisor-checks` / `describe-trusted-advisor-check-result`; `ec2 describe-volumes` / `describe-addresses` / `describe-instances` / `describe-snapshots` / `describe-nat-gateways`; `rds describe-db-snapshots`; `elbv2 describe-load-balancers`; `cloudwatch get-metric-statistics`; `s3api list-buckets` / `get-bucket-lifecycle-configuration` / `list-objects-v2` / `get-bucket-location`. Every one is a `get-*`/`describe-*`/`list-*` read. Nothing here writes.
+`sts get-caller-identity`; `compute-optimizer get-enrollment-status` / `get-ec2-instance-recommendations` / `get-rds-database-recommendations` / `get-lambda-function-recommendations` / `get-auto-scaling-group-recommendations` / `get-ebs-volume-recommendations` / `get-ecs-service-recommendations` / `get-idle-recommendations`; `ce get-savings-plans-purchase-recommendation` / `get-reservation-purchase-recommendation` / `get-savings-plans-coverage` / `get-reservation-coverage` / `get-savings-plans-utilization` / `get-reservation-utilization` / `get-anomalies` / `get-anomaly-monitors` / `get-cost-and-usage` / `get-cost-forecast`; `organizations list-accounts` (optional, when the principal may read it); `cost-optimization-hub list-enrollment-statuses` / `list-recommendations` / `list-recommendation-summaries`; `support describe-trusted-advisor-checks` / `describe-trusted-advisor-check-result`; `ec2 describe-volumes` / `describe-addresses` / `describe-instances` / `describe-snapshots` / `describe-nat-gateways`; `rds describe-db-snapshots`; `elbv2 describe-load-balancers`; `cloudwatch get-metric-statistics`; `s3api list-buckets` / `get-bucket-lifecycle-configuration` / `list-objects-v2` / `get-bucket-location`. Every one is a `get-*`/`describe-*`/`list-*` read. Nothing here writes.
 
 ## 6. Compute Optimizer rightsizing (COST-AWS-001 … 006)
 
@@ -742,6 +744,61 @@ done
 ```
 
 **Expected & failure meaning.** COST-AWS-023: any running instance whose type matches a previous-generation family is listed by ID/type — a presence fact, no dollar (Compute Optimizer's COST-AWS-001 supplies the $ if it recommends a modern shape for the same instance; cross-reference). COST-AWS-024: a NAT gateway with `BytesOutToDestination` summing to `0` over `IDLE_DAYS` bills an hourly charge for nothing — the finding names the gateway ID and its zero-byte window, no dollar. `PREV_GEN` and `IDLE_DAYS` are clearly-marked tuning knobs; record the values used in evidence.
+
+## 14b. Accounts outside the scope and the forward forecast (COST-AWS-026, 027)
+
+```bash
+set -eu
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done
+[ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+[ -f "$CFG" ] || { echo "missing $CFG; run /scoutflo:connect"; exit 1; }
+TT="${CLAUDE_PLUGIN_ROOT}/report-standard/toolkit-targets.sh"
+AWS_KIND=$(sh "$TT" "$CFG" aws kind); AWS_N=$(sh "$TT" "$CFG" aws count)
+[ "${AWS_N:-0}" -ge 1 ] || { echo "no aws target configured"; exit 1; }
+AWS_IDX=0
+if [ "$AWS_KIND" = seq ]; then
+  AWS_IDX=""; _i=0
+  while [ "$_i" -lt "$AWS_N" ]; do
+    [ "$(sh "$TT" "$CFG" aws label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && AWS_IDX=$_i
+    _i=$((_i+1))
+  done
+  [ -n "$AWS_IDX" ] || { echo "select a aws target with SCOUTFLO_TARGET; labels: $(sh "$TT" "$CFG" aws labels | tr '\n' ' ')"; exit 1; }
+fi
+AWS_PROFILE_CFG=$(sh "$TT" "$CFG" aws get "$AWS_IDX" profile)
+AWS_ACCOUNT_CFG=$(sh "$TT" "$CFG" aws get "$AWS_IDX" account_id)
+# Cost Explorer is global; it is served from us-east-1.
+ce_cli() {
+  if [ -n "$AWS_PROFILE_CFG" ]; then aws --profile "$AWS_PROFILE_CFG" --region us-east-1 ce "$@"
+  else aws --region us-east-1 ce "$@"; fi
+}
+AWS_ID=$(if [ -n "$AWS_PROFILE_CFG" ]; then aws --profile "$AWS_PROFILE_CFG" --region us-east-1 sts get-caller-identity --output json; else aws --region us-east-1 sts get-caller-identity --output json; fi) || { echo "AWS identity read failed; stop"; exit 1; }
+printf '%s' "$AWS_ID" | jq -e --arg expected "$AWS_ACCOUNT_CFG" '.Account and ($expected == "" or .Account == $expected)' >/dev/null || { echo "AWS identity differs from aws.account_id; stop"; exit 1; }
+FIRST="$(date -u +%Y-%m-01)"
+PREV="$(date -u -v-1m +%Y-%m-01 2>/dev/null || date -u -d "$FIRST -1 month" +%Y-%m-01)"
+NEXT="$(date -u -v+1m +%Y-%m-01 2>/dev/null || date -u -d "$FIRST +1 month" +%Y-%m-01)"
+END3="$(date -u -v+3m +%Y-%m-01 2>/dev/null || date -u -d "$FIRST +3 month" +%Y-%m-01)"
+
+# COST-AWS-026 every account billed last month. From a member account this lists only
+# that account: record "payer view not available" rather than "no other accounts".
+ce_cli get-cost-and-usage --time-period "Start=$PREV,End=$FIRST" --granularity MONTHLY \
+  --metrics UnblendedCost --group-by Type=DIMENSION,Key=LINKED_ACCOUNT --output json \
+  | jq '[.ResultsByTime[].Groups[] | {account: .Keys[0], billed_usd: (.Metrics.UnblendedCost.Amount|tonumber)}]' \
+  || echo "COST-AWS-026 unknown: linked-account read denied"
+
+# COST-AWS-027 the provider's own forecast for the next three months (context, never savings).
+ce_cli get-cost-forecast --time-period "Start=$NEXT,End=$END3" --granularity MONTHLY \
+  --metric UNBLENDED_COST --output json \
+  | jq '[.ForecastResultsByTime[] | {month: .TimePeriod.Start, forecast_usd: (.MeanValue|tonumber)}]' \
+  || echo "COST-AWS-027 unknown: forecast read denied"
+```
+
+**Expected & failure meaning.** COST-AWS-026: every account other than the audited
+one is listed with its billed amount as **unassessed spend**, beside the savings
+headline. A single row means either one account or a member-account view; the run
+cannot tell which, so ask the customer (SKILL.md, Phase 1 questions) and record the
+answer. COST-AWS-027: the forecast is the provider's figure and goes in the forward
+view next to the customer's declared changes; it is never added to or netted against
+savings. A denied read is `unknown`, never zero.
 
 ## 15. Rendering the AWS cost section
 
