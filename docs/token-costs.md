@@ -62,6 +62,8 @@ The cost roll-up regenerates from the selected current inputs; it does not use t
 
 Migration-plan's local disposition skeleton also reuses existing artifacts. Detail pulls and analysis still add work; source-only mode states the target evidence it cannot assess. The skill plans a migration and does not execute it.
 
+The Auto-RCA readiness policy check runs locally over your policy file. Its provider checks read a few configuration lists per provider and are much smaller than a full audit.
+
 ## Integration-specific cost factors
 
 ### Splunk On-Call
