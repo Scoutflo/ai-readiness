@@ -1,0 +1,110 @@
+{
+  "schema": "scoutflo-auto-rca-contract/v1",
+  "checked": "2026-12-10",
+  "provider_fields_from": "what Scoutflo reads from each provider's webhook and Slack alerts",
+  "actions": ["run", "skip"],
+  "match_list_keys": ["provider", "kind", "status", "severity", "priority", "title", "service", "environment", "team"],
+  "enums": {
+    "kind": ["alert", "incident", "issue"],
+    "status": ["waiting", "open", "acknowledged", "no_data", "resolved", "unknown"],
+    "severity": ["critical", "error", "warning", "info", "unknown"],
+    "priority": ["P1", "P2", "P3", "P4", "P5"]
+  },
+  "limits": {
+    "name_chars": 200,
+    "values": 50,
+    "value_chars": 256,
+    "labels": 50,
+    "label_name_chars": 128
+  },
+  "providers": {
+    "prometheus": {
+      "name": "Prometheus",
+      "kinds": ["alert"],
+      "match": {
+        "provider": ["fixed"],
+        "kind": ["fixed"],
+        "status": ["webhook", "slack"],
+        "severity": ["webhook", "slack"],
+        "title": ["webhook", "slack"],
+        "service": ["webhook", "slack"],
+        "environment": ["webhook", "slack"],
+        "team": ["webhook", "slack"],
+        "labels": ["webhook", "slack"]
+      },
+      "statuses": ["open", "waiting", "resolved"],
+      "webhook_statuses": ["open"],
+      "slack_statuses": ["open"]
+    },
+    "grafana": {
+      "name": "Grafana",
+      "kinds": ["alert"],
+      "match": {
+        "provider": ["fixed"],
+        "kind": ["fixed"],
+        "status": ["webhook", "slack"],
+        "severity": ["webhook", "slack"],
+        "title": ["webhook", "slack"],
+        "service": ["webhook", "slack"],
+        "environment": ["webhook", "slack"],
+        "team": ["webhook", "slack"],
+        "labels": ["webhook", "slack"]
+      },
+      "statuses": ["open", "no_data", "waiting", "resolved"],
+      "webhook_statuses": ["open"],
+      "slack_statuses": ["open"]
+    },
+    "datadog": {
+      "name": "Datadog",
+      "kinds": ["alert"],
+      "match": {
+        "provider": ["fixed"],
+        "kind": ["fixed"],
+        "status": ["webhook", "slack"],
+        "severity": ["webhook", "slack"],
+        "title": ["webhook", "slack"],
+        "service": ["webhook", "slack"],
+        "environment": ["webhook", "slack"],
+        "team": ["webhook", "slack"],
+        "labels": ["webhook", "slack"],
+        "priority": ["webhook"]
+      },
+      "statuses": ["open", "no_data", "resolved"],
+      "webhook_statuses": ["open", "no_data"],
+      "slack_statuses": ["open"],
+      "slack_unreliable": ["severity", "service", "environment", "team", "labels"]
+    },
+    "sentry": {
+      "name": "Sentry",
+      "kinds": ["alert", "issue"],
+      "match": {
+        "provider": ["fixed"],
+        "kind": ["fixed"],
+        "status": ["slack"],
+        "title": ["slack"]
+      },
+      "statuses": ["open", "resolved"],
+      "slack_statuses": ["open"],
+      "slack_kinds": ["alert"],
+      "no_webhook": true
+    },
+    "victorops": {
+      "name": "Splunk On-Call",
+      "kinds": ["incident"],
+      "match": {
+        "provider": ["fixed"],
+        "kind": ["fixed"],
+        "status": ["webhook", "slack"],
+        "title": ["webhook", "slack"],
+        "service": ["webhook"],
+        "environment": ["webhook"],
+        "team": ["webhook"],
+        "labels": ["webhook"]
+      },
+      "statuses": ["open", "acknowledged", "resolved"],
+      "webhook_statuses": ["open", "acknowledged"],
+      "slack_statuses": ["open", "acknowledged"]
+    }
+  },
+  "always_skipped_statuses": ["resolved", "waiting"]
+}

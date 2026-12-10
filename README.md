@@ -40,6 +40,7 @@ flowchart TD
         corr["/scoutflo:correlation-engine<br/>qualified overlaps + evidence-bound cascades"]
         rca["/scoutflo:rca<br/>why is X failing? evidence-cited<br/>root cause + confidence + honest gaps"]
         mig["/scoutflo:migration-plan<br/>plan a provider migration (Datadog→SigNoz):<br/>evidence-cited inventory + cutover — plan-only"]
+        arr["/scoutflo:auto-rca-readiness<br/>will alerts group, will run/skip<br/>policies match — advice only"]
     end
 
     subgraph FIX["④ Fix — only with your explicit yes"]
@@ -95,11 +96,17 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 | Measure alert noise / fatigue (or audit one alerting tool standalone) | `/scoutflo:alert-fatigue` — noise findings with the exact fix, plus measured fire-history |
 | See which service uses which database, cache, or queue (AWS / DigitalOcean / Azure / GCP — or via your APM on any estate) | `/scoutflo:map-topology` — Cloud Mode proposes evidence-backed connections; you confirm them in one batch |
 | Plan a migration off Datadog onto SigNoz | `/scoutflo:migration-plan` — evidence-cited migrate/fix/drop inventory + cutover playbook (plan-only) |
+| Check alerts are ready for Scoutflo Auto-RCA, or find out why a run/skip policy never matches | `/scoutflo:auto-rca-readiness` — warns about alerts that will not group and policies that can never match |
 | Run it on a schedule | `/scoutflo:schedule-audits` |
 
 ---
 
 ## What's new (latest release)
+
+**0.1.255** adds `/scoutflo:auto-rca-readiness`: before you turn Scoutflo
+Auto-RCA on, it warns about alerts that will not group into one case and run/skip
+policies that can never match. Prometheus, Grafana and Sentry reads are proven
+on live systems; Datadog, Splunk On-Call and Alertmanager reads are not yet.
 
 **0.1.254** makes the AWS audits say `unknown` where they could not read: a
 missing S3 permission no longer flags every bucket as having no lifecycle rule,
@@ -219,6 +226,7 @@ Credentials come from your environment, configured provider authentication or th
 | `/scoutflo:audit-all` | Runs every audit you've configured, then correlates across them, into one combined report and Slack brief |
 | `/scoutflo:rca` | Ask *"why is `<service>` failing — give me the RCA?"* — evidence-cited root cause correlated across every report + topology + business context, with a confidence level and an honest list of what it couldn't determine |
 | `/scoutflo:migration-plan` | Read-only migration **plan** between observability providers (currently Datadog → SigNoz): a complete evidence-cited inventory — what to migrate, what to fix first, what to drop (with the audit's proof), what the target already covers, what has no equivalent — plus the dual-write/cutover playbook. Plans only; it changes nothing on either side |
+| `/scoutflo:auto-rca-readiness` | Read-only, non-scored check for Prometheus, Grafana, Datadog, Sentry and Splunk On-Call: will repeated alerts group into one Auto-RCA case, and will your run/skip policies match. The policy check works offline |
 | `/scoutflo:schedule-audits` | Sets up recurring audits via GitHub Actions, cron, or a Claude cloud schedule |
 | `/scoutflo:checkpoint` | On a large estate, pick which discovered services and regions to audit and save that scope for the next run |
 | `/scoutflo:correlation-engine` | Finds shared-resource overlaps and possible dependency chains across the audits you have run |
