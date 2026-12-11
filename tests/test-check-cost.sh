@@ -452,7 +452,12 @@ azure:
 YAML
 for provider in aws azure; do
   mkdir -p "$BIND/$provider"
-  awk '/^```bash$/{n++; inb=1; next} inb && /^```$/{inb=0; next} inb{print > ("'"$BIND/$provider"'/block." n ".sh")}' "$ROOT/skills/audit-cost/references/$provider-cost.md"
+  # The provider file plus its per-area files (aws-cost-billing.md, ...): every block must bind the target.
+  for ref in "$ROOT/skills/audit-cost/references/$provider-cost.md" "$ROOT/skills/audit-cost/references/$provider"-cost-*.md; do
+    [ -f "$ref" ] || continue
+    _area=$(basename "$ref" .md)
+    awk -v out="$BIND/$provider/$_area" '/^```bash$/{n++; inb=1; next} inb && /^```$/{inb=0; next} inb{print > (out ".block." n ".sh")}' "$ref"
+  done
   : > "$BIND_LOG"
   for block in "$BIND/$provider"/*.sh; do
     (cd "$BIND" && HOME="$BIND/home" PATH="$BIND/bin:$PATH" CLAUDE_PLUGIN_ROOT="$ROOT" SCOUTFLO_CONFIG="$BIND/config.yaml" SCOUTFLO_TARGET= sh "$block" > /dev/null 2>&1) && fail "unselected $provider list did not stop: $block"
@@ -578,6 +583,79 @@ if cost_scope_run "$SCOPE/block.4.sh" > "$SCOPE/wrong-target.out" 2>&1; then fai
 grep -q 'run belongs to another config or target' "$SCOPE/wrong-target.out" || fail "selected target binding missing"
 COST_SCOPE_TARGET=
 cost_scope_run "$SCOPE/block.4.sh" > "$SCOPE/bound-complete.out"
+echo "PASS"
+
+
+echo "Test 36: field method (0.1.257+) — totals tie to rows, labels, open decisions, scope approval"
+method() {
+  modern | jq '.toolkit_version="0.1.257"
+  | .findings[0] += {savings_range:{low:340,realistic:340,stretch:340,currency:"USD",rule:"single-figure"},
+      figure_label:"provider-quoted",timing:"behind-commitment",decision:null,gate:null,double_count_of:null}
+  | .findings[1] += {savings_range:{low:0,realistic:0,stretch:80,currency:"USD",rule:"open-decision"},
+      figure_label:"estimated",timing:"this-quarter",
+      decision:{question:"keep the volume for audit?",owner:"data owner",due:"2026-12-20",status:"open"},
+      gate:"S3 data owner sign-off",double_count_of:null}
+  | .findings += [{id:"COST-AWS-030",title:"family move overlaps rightsizing",provider:"aws",area:"cost-optimization",signal:"rightsizing",status:"validated-live",
+      affected:["rds/db-primary"],estimated_monthly_savings_usd:null,savings_source:null,
+      evidence:[{check:"price list",command:"aws pricing get-products",observed:"r6g cheaper"}],recommendation:"see COST-AWS-001",
+      savings_range:{low:100,realistic:150,stretch:200,currency:"USD",rule:"midpoint"},figure_label:"estimated",timing:"this-quarter",
+      decision:null,gate:null,double_count_of:"COST-AWS-001"}]
+  | .summary.opportunities_total=3 | .summary.presence_fact_opportunities=2
+  | .summary += {report_status:"final",scope_approved:{by:"engagement owner",at:"2026-12-05"},
+      scope_coverage:[{area:"billing and commitments",share_of_bill_pct:46,grade:"partial",evidence:"billing/ce.json",clean_results:["$5 outside the main region"],not_done:["commitment end date"]},
+                      {area:"disks and snapshots",share_of_bill_pct:17,grade:"deep",evidence:"disks/volumes.json",clean_results:["all volumes already gp3"],not_done:[]}],
+      savings_build_up:{currency:"USD",low:340,realistic:340,stretch:420,rows:2,duplicates_excluded:1,
+        by_timing:{this_quarter:{low:0,realistic:0,stretch:80},behind_commitment:{low:340,realistic:340,stretch:340},behind_retirement:{low:0,realistic:0,stretch:0}},
+        target_monthly_bill:{amount:3060,basis:"observed spend minus realistic"}},
+      decisions_pending:[{finding_id:"COST-AWS-004",question:"keep the volume for audit?",owner:"data owner",due:"2026-12-20",holds_monthly_usd:80}],
+      reliability_risks:[{title:"filesystem /data 100% full",affected:["i-0abc /data"],evidence:"node_filesystem_avail_bytes=0"}],
+      revisions:[{at:"2026-12-06",reason:"frozen after scope approval",low:340,realistic:340,stretch:420}]}'
+}
+method > "$WORK/f.json"; expect_ok "valid field-method report rejected"
+for mutation in \
+  '.summary.savings_build_up.realistic=8220' \
+  '.summary.savings_build_up.by_timing.this_quarter.stretch=0' \
+  '.summary.savings_build_up.rows=3' \
+  '.findings[2].double_count_of=null' \
+  '.findings[1].savings_range.realistic=40 | .findings[1].savings_range.rule="midpoint"' \
+  '.findings[1].savings_range.realistic=40' \
+  '.findings[0].figure_label="measured"' \
+  '.findings[1].figure_label="AWS"' \
+  '.findings[1].timing="soon"' \
+  '.findings[2].savings_range.realistic=120' \
+  '.findings[0].savings_range.low=400' \
+  '.summary.decisions_pending=[]' \
+  '.summary.decisions_pending[0].holds_monthly_usd=1' \
+  '.summary.scope_approved=null' \
+  '.summary.scope_coverage[1].not_done=["snapshot archive tier"]' \
+  '.summary.scope_coverage[0].not_done=[]' \
+  '.summary.scope_coverage[0].evidence=""' \
+  '.summary.reliability_risks[0].estimated_monthly_savings_usd=10' \
+  'del(.summary.reliability_risks)' \
+  'del(.findings[0].gate)' \
+  '.findings[0].savings_range=null' \
+  '.findings[2].double_count_of="COST-AWS-030"' \
+  'del(.summary.revisions)' \
+  '.summary.savings_build_up=null' \
+  '.findings[2].estimated_monthly_savings_usd=150' \
+  '.summary.revisions[0].reason=""'; do
+  method | jq "$mutation" > "$WORK/f.json"; expect_fail "field-method defect accepted: $mutation"
+done
+method | jq '.summary.report_status="draft" | .summary.scope_approved=null | .summary.revisions=null' > "$WORK/f.json"
+expect_ok "an unapproved draft must still validate"
+method | jq '.findings[1].decision.status="decided" | .findings[1].savings_range={low:0,realistic:40,stretch:80,currency:"USD",rule:"midpoint"}
+  | .summary.decisions_pending=[] | .summary.savings_build_up.realistic=380 | .summary.savings_build_up.by_timing.this_quarter.realistic=40' > "$WORK/f.json"
+expect_fail "a frozen total changed with no dated revision accepted"
+method | jq '.findings[1].decision.status="decided" | .findings[1].savings_range={low:0,realistic:40,stretch:80,currency:"USD",rule:"midpoint"}
+  | .summary.decisions_pending=[] | .summary.savings_build_up.realistic=380 | .summary.savings_build_up.by_timing.this_quarter.realistic=40
+  | .summary.revisions += [{at:"2026-12-09",reason:"owner decided to drop the volume",low:340,realistic:380,stretch:420}]' > "$WORK/f.json"
+expect_ok "a decided row counted at its midpoint rejected"
+method | jq '.findings[1].savings_range={low:-50,realistic:-50,stretch:-50,currency:"USD",rule:"single-figure"} | .findings[1].decision=null
+  | .summary.decisions_pending=[] | .summary.savings_build_up.low=290 | .summary.savings_build_up.realistic=290 | .summary.savings_build_up.stretch=290
+  | .summary.savings_build_up.by_timing.this_quarter={low:-50,realistic:-50,stretch:-50}
+  | .summary.revisions += [{at:"2026-12-09",reason:"support-end surcharge found",low:290,realistic:290,stretch:290}]' > "$WORK/f.json"
+expect_ok "a cost increase shown as negative savings rejected"
+good > "$WORK/f.json"; expect_ok "historical report must not need field-method fields"
 echo "PASS"
 
 echo "=== check-cost self-test passed ==="

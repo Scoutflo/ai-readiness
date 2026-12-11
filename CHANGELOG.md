@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.1.257
+
+`audit-cost` now follows the method of a full field cost audit:
+
+- **Money you can check.** Every priced row has a low, realistic and stretch
+  figure with its rule, a label (provider-quoted, measured or estimated) and a
+  timing (this quarter, behind a commitment, behind a retirement). Totals are
+  built from the rows and must tie; a saving held by an open decision counts 0
+  in the realistic figure; duplicates count once. A final report needs an
+  approved scope, a coverage grade per area and a dated reason for any total
+  that changes after freeze. `check-cost.sh` enforces all of it for reports at
+  0.1.257 and later; older reports still validate.
+- **31 new AWS checks** (`COST-AWS-028` to `058`), split by area: reseller
+  billing and the cash split under a commitment, payer view, guardrails, tags,
+  cost per product, our own platform's cost; memory-aware rightsizing,
+  non-production schedules, price-list family moves, EKS nodes by provisioner,
+  Graviton; per-filesystem fullness, gp3 above baseline, image snapshots, S3
+  old versions (access tested first, lower bounds), incomplete uploads, small
+  objects; database I/O share and shape, the support-end calendar, log groups,
+  metrics; security services (behind security sign-off), cross-zone transfer
+  trend, flow-log limits, fixed network charges and small services.
+- **Six new EKS checks** (`COST-K8S-012` to `017`): Karpenter policy,
+  consolidation blockers, a fallback when Prometheus is missing, non-production
+  capacity, single-architecture images, cross-zone traffic sources; plus a
+  read-only path into private clusters.
+- **One access request on day one**: the read package, with steps the
+  customer runs to validate, simulate, apply and roll it back.
+- A day-by-day run plan, and nine new pressure scenarios.
+
+Every new check is read-only and says `unknown` when a read fails. Live proof
+on a large estate is still owed (see the pull request).
+
 ## 0.1.256
 
 `audit-cost` asks what the bill cannot tell it: your own cost tracker, every

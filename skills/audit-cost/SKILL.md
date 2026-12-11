@@ -146,7 +146,7 @@ echo "Scope resolved from config; verify each provider identity before its reads
 ## Ground rules
 
 - **Live query, not recall.** Every finding comes from a call made this run. Prior `findings.json` cost sections and `correlation.json` are read only to annotate overlaps (`deduplicated: true`) — they are never the source of a finding.
-- **Never invent a number.** `estimated_monthly_savings_usd` is copied verbatim from a provider-native recommendation response, or the field is `null`. No price-table math, ever. (The one hard rule, in every provider reference.)
+- **Never invent a number.** `estimated_monthly_savings_usd` is copied verbatim from a provider-native recommendation response, or the field is `null`. No price-table math in that field, ever. (The one hard rule, in every provider reference.) The business view's low / realistic / stretch range may hold measured or estimated figures, but every one carries its `figure_label` and never enters the native total.
 - **Per-resource or it doesn't ship.** Every finding names the concrete resource(s) in `affected` — id, region/zone, size, age, utilization. "The account has waste" is not a finding.
 - **Read-only by effect.** Not just read-only verbs: `gcloud recommender ... mark-*` and `aws ce ...` write operations are forbidden even though they look like reads. Each reference has a forbidden-command list.
 - **Honest denominators.** A provider whose cost scope is missing is recorded in `providers_excluded` with its reason, never silently dropped and never scored as zero savings.
@@ -214,9 +214,24 @@ report. Scope exclusions are recorded before omitting rows, never silently trunc
 
 Read `~/.scoutflo/topology.json` `business_context` (environment, cost_sensitivity, critical_dependencies) and any saved `audit_scope`. Read the previous run's `findings.json` **from this target's own directory** (`$(dirname "$OUT")/<previous-date>/findings.json`) — under per-target nesting a flat `cost/<date>/` path finds nothing for a selected target, silently losing the trend and dedup seed. Read `./scoutflo-audits/correlation.json` if present — these seed the `deduplicated` annotation and the trend, and nothing else. If none exist, proceed with safe defaults (production / medium sensitivity); state it.
 
+### Read what is already recorded
+
+Before asking anything or scanning anything, read the local records for this
+customer: prior audit runs, decisions, the customer's tracker if one was shared,
+recorded business rules (log retention windows, data residency, who owns which
+bucket). In a field audit the commitment terms and a 180-day log retention rule
+were already in local files before the first round, and the first round still
+proposed changes those rules forbade. Cite each record you used in the scope
+section.
+
+Customer tags help find owners and environments, but treat them as claims. A
+"POC" purpose tag on a live production database, or a `backup_configured=no`
+tag contradicted by fresh image copies, is a stale tag: report it as
+untrustworthy and never act on it.
+
 ### Ask for what the bill cannot tell you
 
-Before the deep reads, ask the customer three questions and record each answer, or
+Before the deep reads, ask the customer four questions and record each answer, or
 "not provided", in the report's scope section:
 
 1. **Their own cost tracker or savings plan.** Many teams already run one, with
@@ -232,11 +247,94 @@ Before the deep reads, ask the customer three questions and record each answer, 
 3. **Known changes ahead.** New workloads, approved increases, migrations still
    running both platforms. These feed the forward view in Phase 4. Record them as
    declared, with who said so.
+4. **The recorded gate on each kind of action.** Log retention windows (a log
+   group or old search cluster may have to stay readable for months), partner IP
+   allowlists that pin today's NAT addresses, the data owner of each bucket,
+   per-client rules such as "two stages per client". Every recommendation names
+   the gate it waits on in its `gate` field, or null when none is recorded.
+   Also ask on day one for the two AWS advisors to be switched on (a customer
+   write, and about a day before results) and for the read package in
+   [the AWS reference](references/aws-cost.md#20-the-read-package-one-sealed-request-on-day-one).
 
 - ❌ Audit one account, report savings against its bill, and learn later that other
   accounts existed and the team's own tracker already covered many of the items.
 - ✅ Ask on day one, reuse the tracker's owners and done items, verify the done
   claims live, and name every account you did not read.
+
+**Verify, don't inherit.** A tracker's "done" is a claim. In a field audit four
+items marked done were still live (an image rescan window, control-plane log
+types, two public IPs, two network interfaces). Check each one with a read and
+report "marked done, still present" with what you saw. Join a tracker to the bill
+by resource ID, never by resource Name: a Name reused across several instances
+repeats the same charges and inflated one customer workbook by about a quarter.
+
+### The scope is a deliverable, approved before any report
+
+Build the scope table before the deep reads and get the user's approval of it.
+Until then the output is a draft (`report_status: "draft"`); `check-cost.sh`
+refuses `final` without `scope_approved`. A first pass sold as a report went
+through four versions in the field because its scope was never fixed.
+
+Default areas, ranked at run time by their share of the bill:
+
+| # | Area | Reference |
+| --- | --- | --- |
+| 1 | Billing and commitments (reseller, plan, accounts, forecast) | [aws-cost.md](references/aws-cost.md), [aws-cost-billing.md](references/aws-cost-billing.md) |
+| 2 | Servers (EC2) | [aws-cost.md](references/aws-cost.md), [aws-cost-compute.md](references/aws-cost-compute.md) |
+| 3 | Kubernetes / EKS | [kubernetes-cost.md](references/kubernetes-cost.md), [aws-cost-compute.md](references/aws-cost-compute.md) |
+| 4 | Disks and snapshots | [aws-cost-storage.md](references/aws-cost-storage.md) |
+| 5 | Object storage (S3) | [aws-cost-storage.md](references/aws-cost-storage.md) |
+| 6 | Databases and caches | [aws-cost-data.md](references/aws-cost-data.md) |
+| 7 | Logging and metrics (CloudWatch) | [aws-cost-data.md](references/aws-cost-data.md) |
+| 8 | Security services (needs security sign-off) | [aws-cost-platform.md](references/aws-cost-platform.md) |
+| 9 | Network and data transfer | [aws-cost-platform.md](references/aws-cost-platform.md) |
+| 10 | Small services | [aws-cost-platform.md](references/aws-cost-platform.md) |
+| 11 | Governance | [aws-cost-billing.md](references/aws-cost-billing.md) |
+| 12 | Our own platform's footprint | [aws-cost-billing.md](references/aws-cost-billing.md) |
+| 13 | Business view: cost per product, client or unit | [unit-economics.md](references/unit-economics.md), [aws-cost-billing.md](references/aws-cost-billing.md) |
+
+Each row of `scope_coverage` carries the area, its share of the bill, a grade, the
+evidence file, the clean results and what was promised but not done:
+
+- **deep** only when every promised sub-item has evidence. One missing sub-item
+  makes it **partial**. In the field, eight of twelve areas were first graded done
+  and only five were.
+- **none** says why (access, time, the customer's choice).
+- **Clean results are listed.** "All 605 disks already gp3", "$5 a month outside
+  the main region", "no engine in paid extended support". Silence must never
+  mean "not checked".
+
+Critique the ask in the scope as well: if most of the money sits in four areas,
+say so and propose depth there rather than more breadth.
+
+### Research each area when you open it
+
+Re-read the provider's current documentation for an area when you open it, not
+once at the start; in the field, research front-loaded on day one missed changes
+that later rounds measured but did not re-read. Record each source URL and the
+date read in the area's evidence. A claim found only in a blog or vendor article
+is marked unverified until a provider page confirms it.
+
+Prices come from the provider's price list with a read date (AWS: `aws pricing
+get-products`, us-east-1 endpoint). Newer is not always cheaper: in one region
+an m8a cost 2.3 times the m6a it would have replaced. Price each move in the
+customer's region before recommending it.
+
+### The run, phase by phase
+
+A field-depth audit takes about a week. Keep to the boxes; a phase that slips
+moves the next, it does not get skipped.
+
+| Day | Phase | Done when |
+| --- | --- | --- |
+| 0 | Intake and access | Records read, the four questions asked, the read package and advisor enrollment requested in one message ([the read package](references/aws-cost.md#20-the-read-package-one-sealed-request-on-day-one)) |
+| 1 | Collect and approve scope | Every `unknown` line the blocks print (and the doctor's cost-permission row) is recorded as a gap in the coverage view, the scope ranked by bill share is approved (`scope_approved`) |
+| 2–3 | Deep areas | Each area researched when opened, graded deep, partial or none with evidence |
+| 4 | Draft | `report_status: draft`, every open decision listed with an owner and date |
+| 5 | Tracker check and freeze | The customer's own tracker checked live, totals frozen (`revisions` first entry), `report_status: final` |
+
+After freeze, a total changes only with a new dated `revisions` entry; the
+validator fails a final report whose totals moved without one.
 
 ## Phase 2: Per-provider deep cost checks
 
@@ -284,6 +382,35 @@ report that does. Every finding carrying a measured ratio states its `basis` (`p
 `max over 7d`, `snapshot <ts>`), and a single finding never mixes a window with a snapshot: split
 them, so a point-in-time reading is never read as a sustained trend.
 
+### Money integrity
+
+Every priced row, measured or estimated, follows the same rules, and
+`check-cost.sh` enforces them for files from 0.1.257 on
+([cost-schema.md](../../report-standard/cost-schema.md#field-method-toolkit_version-01257-and-later)):
+
+- **A range per row**: low / realistic / stretch. Realistic is the midpoint of a
+  range, half of an "up to" figure, and **zero** for a row behind an open
+  decision. State this rule in words in the report.
+- **A label per figure**: provider-quoted, measured or estimated.
+- **Totals come from visible rows only.** `savings_build_up` is the sum of the
+  counted rows, never a hand-rounded number; render it as a build-up table. In
+  the field the headline drifted across five versions before it tied to its rows.
+- **No double counting.** A row that overlaps another (a family move that
+  overlaps rightsizing on the same servers, an idle-volume row inside a
+  disk-type row) sets `double_count_of` and stays visible but uncounted.
+- **Timing split**: this quarter, behind the commitment, behind retirements;
+  and a **target bill**: what the monthly bill should be once the realistic case
+  lands, with its basis.
+- **Cost increases are negative rows** (a new workload, a larger disk), so the
+  target bill includes them; they are never hidden or netted inside another row.
+- **Decisions Pending**: every row whose saving waits on a decision is listed
+  with the decision, who decides, the date and the saving it holds.
+- **Currency and annual figures** when finance asks: convert with the rate and
+  source stated (the customer's own rate if they use one), and label annual
+  figures as 12 × monthly.
+- **Re-check live before final**, record the read time, then freeze the numbers.
+  A later change to a frozen number carries a dated reason in the report.
+
 ### Make the report usable by the people who pay the bill
 
 A savings list answers "what could we cut". Finance asks "when does the bill drop,
@@ -313,7 +440,25 @@ run already read or the customer declared, and none invents a figure:
   Take owners and dates from the customer or their tracker; write "to name" when
   none is given. A ledger moves people faster than an owner column.
 - **Cost increases already coming.** List approved or requested increases (a larger
-  disk, a new environment) as their own lines. Never net them against savings.
+  disk, a new environment) as their own negative rows, never netted inside a
+  saving.
+
+### Report shape
+
+- **Page 1 is for an executive**: the native total as the headline and,
+  beside it, the labelled range from the build-up, the timing split, the
+  target bill, the top actions with owners, the risks and the decisions pending.
+- **Credit the customer's own good choices** (NAT instances instead of gateways,
+  two zones, AMD families) in their own section, separate from our proposals.
+- **Name our own platform's cost honestly.** If Scoutflo or another vendor
+  installed agents, Argo CD, Prometheus or a cluster, show what that footprint
+  costs and an honest return figure. In the field, cross-zone traffic doubled the
+  month the platform went live; the report says so with the fix.
+- **Reliability risks found on the way** (a full filesystem, a cache at 100%
+  memory, an undersized NAT instance) go in `reliability_risks` and their own
+  section, never as savings.
+- **Standing limits**, printed in every report: what could not be read and what
+  would read it (see the AWS reference's limits list).
 
 ```bash
 set -eu
@@ -441,6 +586,11 @@ Every finding is report-only (cost changes are out of scope for automation here 
 | Unbounded grind over a huge estate with no scoping question | Estate sizing pauses on large/xlarge and offers scope choices via cli-interactive + checkpoint, saved to topology.json |
 | GCP recommender missed in most zones | The GCP reference loops every active zone/region (the per-location gotcha); judging from one location is a false pass |
 | A missing cost scope silently zeroing a provider | The provider is recorded in `providers_excluded` with the doctor's reason; presence-fact checks still run where list permissions exist |
+| Totals that do not tie to the rows, or drift between versions | `savings_build_up` is summed from counted rows and checked by `check-cost.sh`; numbers are frozen with dated reasons for later changes |
+| A realistic case that counts money still waiting on a decision | Rule `open-decision` forces realistic 0 and lists the row in `decisions_pending` |
+| A first pass presented as the report | `report_status` stays `draft` until the user approves the scope table |
+| Generous coverage grades, silence read as "checked" | `deep` needs evidence for every sub-item; clean results are listed |
+| Tracker "done" items copied without checking | Each done item gets a live read; "marked done, still present" is its own line |
 | Running check-report.sh on this report | This is a ranked-savings report (no 0–100 score); it is validated by check-cost.sh, not check-report.sh |
 
 ## Maturity note (v0.1.79)

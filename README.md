@@ -103,6 +103,10 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
+**0.1.257** brings the cost audit to field depth: ranges with a stated rule,
+totals that tie to the rows, an approved scope and coverage grades, 31 new AWS
+and 6 new EKS cost checks, and one access request on day one.
+
 **0.1.256** makes the cost audit useful to whoever pays the bill: it asks for your
 own cost tracker and every billed account, shows other accounts as unassessed
 spend, adds the provider's forecast, and lists the decisions waiting, with owners

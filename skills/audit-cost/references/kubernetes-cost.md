@@ -30,6 +30,12 @@ Kubernetes bills nothing on its own — the money lives in the cloud nodes and d
 | COST-K8S-009 | **Where a cluster's money actually goes**: net spend attributed per namespace and workload, ranked, with each one's request-vs-usage ratio beside it | COST-GCP-024 (the cloud's billing export + cost-allocation labels) joined to this cluster's requests/usage | **Native $** — verbatim export spend per namespace; the *saving* stays indicative or unpriced |
 | COST-K8S-010 | Node-pool economics: capacity type, machine family and zone spread versus what the workload needs | `kubectl get nodes` labels (instance type, spot/preemptible, zone) + the node pool's own billed spend | **Indicative** for a priced capacity-type or family change; presence fact for zone spread |
 | COST-K8S-011 | **The orphan chain**: one dead workload billing across several resource types at once, rolled into a single finding | Joins this file's own COST-K8S-003/005/006 to the cloud's disk and snapshot findings (COST-GCP-005/020/022) by backing-volume identity | Sums only the **already-sourced** figures from the joined findings; invents nothing, and the chain is marked `deduplicated` so nothing is double-counted |
+| COST-K8S-012 | Karpenter consolidation policy and disruption budgets that stop node savings | `kubectl get nodepools.karpenter.sh -o json` | None (presence fact); the saving belongs to COST-AWS-040 |
+| COST-K8S-013 | Consolidation blockers: PDBs allowing no disruption, required anti-affinity, hard zone spread, `do-not-disrupt`, zonal volumes, DaemonSet overhead, pod-count limits | `kubectl get pdb,pods,ds,nodes,pv -o json` | None (presence fact, per blocker and per node) |
+| COST-K8S-014 | Requests versus usage when no Prometheus is configured: the fallback chain and the agent-only case | Prometheus → Kubecost/OpenCost query service → metrics-server, in that order | None — ratio fact, labelled with the source and window used |
+| COST-K8S-015 | Non-production capacity that never sleeps and never runs on spot | `kubectl get nodes -o json` (capacity-type labels) + node creation times | None (presence fact); schedules are priced in COST-AWS-037 |
+| COST-K8S-016 | Images that block a move to Graviton (single-architecture) | `kubectl get pods -o json` image list, checked against ECR (COST-AWS-041) | None (presence fact) |
+| COST-K8S-017 | Cross-zone traffic sources: zone spread of chatty pairs, topology-aware routing, Kafka rack awareness | Prometheus `container_network_*` by pod + node zone labels; `kubectl get svc -o json` | None — bytes per pod pair; the cost sits in COST-AWS-055 |
 
 Only **COST-K8S-008 and COST-K8S-009** can ever carry a dollar, and only when a cost source is present and returns one. **COST-K8S-001 through COST-K8S-007 are presence/ratio facts and carry no `$` under any circumstance.**
 
@@ -522,6 +528,164 @@ if the data might be wanted, then the PV object, then the backing disk, then the
 order wrong is how a Retain-policy volume becomes unrecoverable, so the order is part of the finding,
 not a footnote. A chain whose owner still exists at non-zero replicas is a bug in the join, not a
 finding: drop it and say the owner was live.
+
+## 12e. Karpenter policy and budgets (COST-K8S-012)
+
+```bash
+set -eu
+KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+if NP=$(kubectl --context "$KUBE_CONTEXT" get nodepools.karpenter.sh -o json 2>/dev/null); then
+  printf '%s' "$NP" | jq -c '[.items[]? | {nodepool: .metadata.name,
+      policy: (.spec.disruption.consolidationPolicy // "not set"),
+      consolidate_after: (.spec.disruption.consolidateAfter // "not set"),
+      budgets: (.spec.disruption.budgets // []),
+      capacity_types: ([.spec.template.spec.requirements[]? | select(.key == "karpenter.sh/capacity-type") | .values[]] // []),
+      limits: (.spec.limits // {})}]'
+else
+  echo "COST-K8S-012 not run: no Karpenter NodePool API in this cluster, or the read was denied"
+fi
+```
+
+**Expected and what it means.** `WhenEmpty` only removes empty nodes; it never
+moves pods to pack them, so half-used nodes stay. `WhenEmptyOrUnderutilized`
+packs. A budget of `nodes: "0"` (or a schedule that is always on) blocks all
+voluntary disruption. Report the policy as a fact, then count the nodes this
+NodePool actually owns (COST-AWS-040): in the field the lever was a managed
+node group pinned at its minimum, not Karpenter, because Karpenter owned only a
+few nodes. Never call Karpenter the lever before that count.
+
+## 12f. Consolidation blockers (COST-K8S-013)
+
+```bash
+set -eu
+KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+K() { kubectl --context "$KUBE_CONTEXT" "$@"; }
+if P=$(K get pdb -A -o json 2>/dev/null); then
+  printf '%s' "$P" | jq -c '{pdbs_allowing_no_disruption: [.items[]? | select((.status.disruptionsAllowed // 0) == 0 and (.status.expectedPods // 0) > 0) | "\(.metadata.namespace)/\(.metadata.name)"]}'
+else echo "COST-K8S-013 pdb read unknown"; fi
+if PODS=$(K get pods -A -o json 2>/dev/null); then
+  printf '%s' "$PODS" | jq -c '{
+    required_anti_affinity: ([.items[]? | select(.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution) | .metadata.namespace] | group_by(.) | map({(.[0]): length}) | add // {}),
+    hard_zone_spread: ([.items[]? | select(any(.spec.topologySpreadConstraints[]?; .whenUnsatisfiable == "DoNotSchedule")) | .metadata.namespace] | group_by(.) | map({(.[0]): length}) | add // {}),
+    do_not_disrupt: [.items[]? | select(.metadata.annotations["karpenter.sh/do-not-disrupt"] == "true") | "\(.metadata.namespace)/\(.metadata.name)"],
+    pods_per_node: ([.items[]? | select(.spec.nodeName) | .spec.nodeName] | group_by(.) | map({node: .[0], pods: length}) | sort_by(-.pods) | .[:10])}'
+else echo "COST-K8S-013 pod read unknown"; fi
+if N=$(K get nodes -o json 2>/dev/null); then
+  printf '%s' "$N" | jq -c '{node_pod_limits: [.items[]? | {node: .metadata.name, max_pods: .status.allocatable.pods, type: .metadata.labels["node.kubernetes.io/instance-type"]}]}'
+else echo "COST-K8S-013 node read unknown"; fi
+if PV=$(K get pv -o json 2>/dev/null); then
+  printf '%s' "$PV" | jq -c '{zonal_volumes: ([.items[]? | select(.spec.nodeAffinity) | (.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[]? | select(.key | test("zone")) | .values[0])] | group_by(.) | map({(.[0]): length}) | add // {})}'
+else echo "COST-K8S-013 pv read unknown"; fi
+if DS=$(K get ds -A -o json 2>/dev/null); then
+  printf '%s' "$DS" | jq -c '{daemonset_requests_per_node: [.items[]? | {ds: "\(.metadata.namespace)/\(.metadata.name)", cpu: [.spec.template.spec.containers[]?.resources.requests.cpu // "0"], memory: [.spec.template.spec.containers[]?.resources.requests.memory // "0"]}]}'
+else echo "COST-K8S-013 daemonset read unknown"; fi
+```
+
+**Expected and what it means.** Each blocker is a reason a node cannot be
+emptied: a PDB that allows no disruption, a required anti-affinity or a hard
+zone spread that needs a node per replica or zone, a `do-not-disrupt` pod, a
+volume pinned to one zone, DaemonSets whose requests are paid on every node,
+and the pods-per-node ceiling of small instance types. List them per node
+group before promising any node reduction; a saving that ignores them will
+not happen. Nodes removed from under a Savings Plan do not lower the invoice
+until the commitment is rebalanced (timing `behind-commitment`).
+
+## 12g. Requests versus usage without Prometheus (COST-K8S-014)
+
+Use the first source that answers, and name it and its real window in the
+finding:
+
+1. Prometheus (`kubernetes.prometheus_url`), the queries in section 5. If it
+   returns fewer days than asked (retention), state the real window.
+2. A Kubecost or OpenCost **query service** (`/model/allocation` or
+   `/allocation`), section 12. Some installs run only the agent that ships
+   data elsewhere and expose no query service; then this source is
+   `not available (agent only)`, not "no data".
+3. metrics-server (`kubectl top pods -A`): a single snapshot, labelled one.
+
+```bash
+set -eu
+KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+COST_URL=""                        # kubernetes.cost_integration_url, if any
+if [ -n "$COST_URL" ]; then
+  if R=$(curl -fsS --max-time 20 -w '\n%{content_type}' "$COST_URL/model/allocation?window=7d&aggregate=namespace" 2>/dev/null) && printf '%s' "$R" | tail -1 | grep -q json; then
+    printf '%s' "$R" | sed '$d' | jq -c '[.data[0]? // {} | to_entries[] | {namespace: .key, cpu_efficiency: .value.cpuEfficiency, ram_efficiency: .value.ramEfficiency}]'
+  else
+    echo "COST-K8S-014: cost endpoint gave no JSON allocation; record 'not available (agent only or unreachable)'"
+  fi
+fi
+if TOP=$(kubectl --context "$KUBE_CONTEXT" top pods -A --no-headers 2>/dev/null) && [ -n "$TOP" ]; then
+  echo "COST-K8S-014 source: metrics-server snapshot taken $(date -u +%Y-%m-%dT%H:%M:%SZ)"; printf '%s\n' "$TOP" | head -50
+else
+  echo "COST-K8S-014 unknown: metrics-server did not answer"
+fi
+```
+
+## 12h. Non-production capacity (COST-K8S-015)
+
+```bash
+set -eu
+KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+NODES=$(kubectl --context "$KUBE_CONTEXT" get nodes -o json 2>/dev/null) || { echo "COST-K8S-015 unknown: node read failed"; exit 0; }
+printf '%s' "$NODES" | jq -c '[.items[] | {node: .metadata.name,
+   capacity: (.metadata.labels["karpenter.sh/capacity-type"] // .metadata.labels["eks.amazonaws.com/capacityType"] // "unknown"),
+   group: (.metadata.labels["karpenter.sh/nodepool"] // .metadata.labels["eks.amazonaws.com/nodegroup"] // "unknown"),
+   created: .metadata.creationTimestamp}] | group_by(.group) | map({group: .[0].group, nodes: length, capacity: ([.[].capacity] | unique)})'
+```
+
+**Expected and what it means.** A non-production cluster or node group that
+runs all night on on-demand capacity is a candidate for spot and for scaling
+down out of hours. Confirm what must stay up (CI runners, shared databases)
+with its owner; schedules are priced in COST-AWS-037.
+
+## 12i. Single-architecture images (COST-K8S-016)
+
+```bash
+set -eu
+KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+PODS=$(kubectl --context "$KUBE_CONTEXT" get pods -A -o json 2>/dev/null) || { echo "COST-K8S-016 unknown: pod read failed"; exit 0; }
+printf '%s' "$PODS" | jq -r '[.items[].spec.containers[].image] | unique[]'
+```
+
+**Expected and what it means.** The unique image list. Check each image's
+architectures in ECR (COST-AWS-041) or its public registry; any image without
+an arm64 build blocks moving that workload to Graviton nodes.
+
+## 12j. Cross-zone traffic sources (COST-K8S-017)
+
+```bash
+set -eu
+KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+PROM_URL="http://localhost:9090"   # kubernetes metrics source (Prometheus)
+if Q=$(curl -fsSG --max-time 60 "$PROM_URL/api/v1/query" --data-urlencode 'query=topk(20, sum by (namespace, pod) (rate(container_network_transmit_bytes_total[1d])))') \
+   && printf '%s' "$Q" | jq -e '.status == "success"' >/dev/null 2>&1; then
+  printf '%s' "$Q" | jq -c '[.data.result[]? | {namespace: .metric.namespace, pod: .metric.pod, tx_mb_per_s: ((.value[1] | tonumber) / 1048576 | . * 100 | round / 100)}]'
+else
+  echo "COST-K8S-017 unknown: Prometheus query failed; senders not known"
+fi
+SVC=$(kubectl --context "$KUBE_CONTEXT" get svc -A -o json 2>/dev/null) || { echo "COST-K8S-017 unknown: service read failed"; exit 0; }
+printf '%s' "$SVC" | jq -c '{topology_aware: [.items[] | select(.metadata.annotations["service.kubernetes.io/topology-mode"] == "Auto" or .spec.trafficDistribution) | "\(.metadata.namespace)/\(.metadata.name)"]}'
+```
+
+**Expected and what it means.** The top senders by bytes, to join with each
+pod's node zone. A chatty pair spread across zones, a Kafka cluster whose
+clients do not use rack awareness, or a busy service with no topology-aware
+routing pays cross-zone transfer on every byte, both directions. Report bytes
+per pod; the money stays on the bill (COST-AWS-055).
+
+## 12k. Private clusters
+
+An EKS cluster with no public endpoint can still be read without changing it,
+through a runner that is already inside the VPC (a bastion or CI runner with
+the SSM agent), if the customer allows it:
+
+1. `aws ssm start-session --target <runner-instance-id> --document-name AWS-StartPortForwardingSessionToRemoteHost --parameters '{"host":["<endpoint-host>"],"portNumber":["443"],"localPortNumber":["<local-port>"]}'` (with `--profile` and `--region` from the config).
+2. `aws eks update-kubeconfig --name <cluster> --kubeconfig <temp-file>` (a temporary file, never the user's default kubeconfig).
+3. `kubectl --kubeconfig <temp-file> --server https://127.0.0.1:<local-port> --tls-server-name <endpoint-host> get ...` with read verbs only.
+4. Close the session and delete the temporary file when done.
+
+Without such a runner, the workload checks are `not run` with that reason
+(a standing limit in [aws-cost.md](aws-cost.md#18-standing-limits-print-them-in-every-report)).
 
 ## 13. Named defaults
 
