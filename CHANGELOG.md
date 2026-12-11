@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.255
+
+New skill `auto-rca-readiness`: a read-only, non-scored check to run before
+turning Scoutflo Auto-RCA on, for Prometheus/Alertmanager, Grafana, Datadog,
+Sentry and Splunk On-Call. It reports alerts that have no lasting ID, recovery
+messages set up the wrong way, severities a policy cannot read and delivery setup gaps
+(`ARR-001` to `ARR-004`), and checks draft run/skip policies offline: whether
+they are valid and whether each field they use is sent by the provider
+(`ARR-005`, `ARR-006`), separately for webhook and Slack delivery, since Slack
+messages carry fewer fields. It warns and never blocks or changes anything. The
+policy check is covered by tests. The Prometheus, Grafana and Sentry reads were
+run against live systems; the Datadog, Splunk On-Call and Alertmanager reads
+were not.
+
 ## 0.1.254
 
 AWS audits say `unknown` where they could not read. A denied or redirected S3
