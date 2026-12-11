@@ -784,7 +784,8 @@ END4="$(date -u -v1d -v+4m +%Y-%m-01 2>/dev/null || date -u -d "$FIRST +4 month"
 # that account: record "payer view not available" rather than "no other accounts".
 # Capture first, then parse: `aws ... | jq || ...` would hide a failed read.
 if R=$(ce_cli get-cost-and-usage --time-period "Start=$PREV,End=$FIRST" --granularity MONTHLY \
-  --metrics UnblendedCost --group-by Type=DIMENSION,Key=LINKED_ACCOUNT --output json) && [ -n "$R" ]; then
+  --metrics UnblendedCost --group-by Type=DIMENSION,Key=LINKED_ACCOUNT --output json) &&
+  printf '%s' "$R" | jq -se 'length == 1 and (.[0].ResultsByTime | type == "array")' >/dev/null 2>&1; then
   printf '%s' "$R" | jq -r '[.ResultsByTime[].Groups[] | {account: .Keys[0], billed_usd: (.Metrics.UnblendedCost.Amount|tonumber)}] as $a
     | if ($a | length) == 0 then "COST-AWS-026 unknown: no account rows returned" else ($a | tojson) end,
       (if .NextPageToken then "COST-AWS-026 partial: more accounts than one page returns" else empty end)'
@@ -794,7 +795,8 @@ fi
 
 # COST-AWS-027 the provider's own forecast: the current month (the request starts today), then three full months.
 if F=$(ce_cli get-cost-forecast --time-period "Start=$TODAY,End=$END4" --granularity MONTHLY \
-  --metric UNBLENDED_COST --output json) && [ -n "$F" ]; then
+  --metric UNBLENDED_COST --output json) &&
+  printf '%s' "$F" | jq -se 'length == 1 and (.[0].ForecastResultsByTime | type == "array" and length > 0)' >/dev/null 2>&1; then
   printf '%s' "$F" | jq -c '[.ForecastResultsByTime[] | {from: .TimePeriod.Start, to: .TimePeriod.End, forecast_usd: (.MeanValue|tonumber)}]'
 else
   echo "COST-AWS-027 unknown: forecast read failed"

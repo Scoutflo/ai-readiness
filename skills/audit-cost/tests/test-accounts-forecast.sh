@@ -13,6 +13,7 @@ cat > "$tmp/bin/aws" <<'S'
 while :; do case "$1" in --profile|--region) shift 2 ;; *) break ;; esac; done
 [ "$1" != sts ] || { echo '{"Account":"stub"}'; exit 0; }
 [ "${DENY:-}" != "$2" ] || { echo "AccessDenied" >&2; exit 254; }
+[ "${ODD:-}" != 1 ] || { echo '{}'; exit 0; }
 case "$2" in
   get-cost-and-usage)
     if [ "${EMPTY:-}" = 1 ]; then echo '{"ResultsByTime":[{"Groups":[]}]}'
@@ -32,4 +33,5 @@ got="$(DENY=get-cost-and-usage run)"; has "$got" 'COST-AWS-026 unknown' "denied 
 got="$(DENY=get-cost-forecast run)"; has "$got" 'COST-AWS-027 unknown' "denied forecast"
 got="$(EMPTY=1 run)"; has "$got" 'COST-AWS-026 unknown' "empty account list"
 got="$(PAGE=',"NextPageToken":"x"' run)"; has "$got" 'COST-AWS-026 partial' "second page"
+got="$(ODD=1 run)" || { echo "FAIL: unexpected response aborted"; exit 1; }; has "$got" 'COST-AWS-026 unknown' "odd accounts"; has "$got" 'COST-AWS-027 unknown' "odd forecast"
 echo "PASS: billed accounts and forecast reads"
