@@ -2,6 +2,32 @@
 
 Runnable, read-only checks for the [Cost and Resource Optimization](../SKILL.md#phase-10-cost-and-resource-optimization-not-scored) section of [audit-aws](../SKILL.md). This section is never scored: every finding here carries `points_recoverable: 0` and `area: cost-optimization`, and none of it enters `score.categories` or `score.excluded`. IDs are `AWSOPT-NNN`, a separate registered prefix from the reliability catalog's `AWS-NNN` in [aws-checks.md](aws-checks.md), so a reader can tell which axis a finding belongs to at a glance.
 
+## 0. The audit-cost catalog is the single source
+
+`audit-cost` owns AWS cost checking; this section is a quick pass inside the
+reliability audit. Each `AWSOPT` check maps to the `COST-AWS` check that holds
+the authoritative commands and rules in
+[audit-cost's AWS reference](../../audit-cost/references/aws-cost.md). Where
+the two differ, the `COST-AWS` version wins, and a fix lands there first. The
+deeper checks (`COST-AWS-028` to `058`: reseller billing, memory-aware
+rightsizing, per-filesystem fullness, S3 old versions, databases, data transfer
+and the rest) run only in `audit-cost`. When a reader wants savings they can act
+on, point them to `/scoutflo:audit-cost`.
+
+| AWSOPT | Same check in audit-cost |
+| --- | --- |
+| AWSOPT-001 | COST-AWS-001, COST-AWS-002 (memory-aware review in COST-AWS-036) |
+| AWSOPT-002 | COST-AWS-016 |
+| AWSOPT-003 | COST-AWS-017 |
+| AWSOPT-004 | COST-AWS-018 |
+| AWSOPT-005 | COST-AWS-019 |
+| AWSOPT-006 | COST-AWS-010 |
+| AWSOPT-007 | COST-AWS-011 |
+| AWSOPT-008 | COST-AWS-014 |
+| AWSOPT-009 | COST-AWS-021 (old versions and incomplete uploads in COST-AWS-045, 046) |
+| AWSOPT-010 | COST-AWS-020 (image-owned snapshots in COST-AWS-044) |
+| AWSOPT-011 | COST-AWS-013 |
+
 ## 1. The one hard rule
 
 `estimated_monthly_savings_usd` appears on a finding only when the number comes straight from an AWS-native recommendation API response, Compute Optimizer or Cost Explorer, copied verbatim, never recomputed from raw metrics against a price table you assembled. Every other finding in this file, unattached volumes, idle load balancers, snapshot sprawl, lifecycle gaps, is a presence or absence fact: report it with no dollar figure rather than invent one. This mirrors the toolkit-wide rule that errors are evidence, never invented; applied to cost, an unverified number is worse than no number, because it gets copied into a budget conversation.

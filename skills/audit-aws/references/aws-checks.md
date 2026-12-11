@@ -62,6 +62,15 @@ One permanent ID per check. IDs never change or get reused; retired checks keep 
 | AWS-063 | Alerting coverage and configuration | No paging alarm left indefinitely with ActionsEnabled=false (forgotten mute) | medium |
 | AWS-064 | Alerting coverage and configuration | Composite alarms (AlarmRule + ActionsSuppressor) used for native correlation where child alarms fan out | medium |
 | AWS-065 | Alerting coverage and configuration | Paging alarms wire OKActions so a return to OK resolves downstream incidents | info |
+| AWS-066 | Compute health and coverage | No filesystem is near full: fullness and days to full are judged per filesystem, never summed per server | high |
+| AWS-067 | Compute health and coverage | A NAT instance (where used instead of a NAT gateway) is not saturating CPU, CPU credits or network | medium |
+| AWS-068 | Compute health and coverage | Servers holding state are covered by AWS Backup or a DLM snapshot policy | high |
+| AWS-069 | Log forwarding, retention, and account-level observability | GuardDuty runtime monitoring covers EKS clusters where GuardDuty is on | medium |
+| AWS-070 | Log forwarding, retention, and account-level observability | Security Hub, where enabled, runs more than one standard (not a single checklist) | low |
+| AWS-071 | Log forwarding, retention, and account-level observability | At least one AWS budget with an alert and one cost anomaly monitor exist | medium |
+| AWS-072 | Managed databases | No cache node sits at or near 100% memory with evictions | high |
+| AWS-073 | Uptime and availability | EKS worker nodes span at least three Availability Zones where the region has them | medium |
+| AWS-074 | Log forwarding, retention, and account-level observability | VPC flow logs record accepted traffic, not only rejected, where traffic must be attributable | low |
 
 ## 3. Target profile
 
@@ -801,6 +810,186 @@ Expected: each detector's `anomalyDetectorStatus` is one of `INITIALIZING | TRAI
 
 - ❌ `Logs pass: CloudTrail is enabled.`
 - ✅ `Logs partial: CloudTrail is enabled and multi-region (AWS-052 pass), but three production log groups have no retention set and no subscription filter, so incident logs age out silently with nothing centrally searchable (AWS-050 fail, AWS-051 fail, named log groups listed).`
+
+## 10A. Reliability risks the cost work surfaces (AWS-066 to AWS-074)
+
+These checks came from a full cost audit, where they were found on the way and
+were not money. They are scored here like any other check. Each block uses the
+resolved profile and region wrapper from section 4, and a failed read is
+`blocked`, never a pass.
+
+### 10A.1 Per-filesystem fullness (AWS-066)
+
+```bash
+set -eu
+aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+if M=$(aws_cli cloudwatch list-metrics --namespace CWAgent --metric-name disk_used_percent --output json 2>/dev/null); then
+  printf '%s' "$M" | jq -r '.Metrics[]? | [.Dimensions[]? | "\(.Name)=\(.Value)"] | join(" ")' | head -200
+else
+  echo "AWS-066 blocked: CWAgent disk metrics could not be listed"
+fi
+```
+
+Expected: one line per filesystem (`InstanceId`, `path`, `device`, `fstype`).
+Read each one's `disk_used_percent` over 14 days with `get-metric-data` using
+exactly those dimensions, and judge each filesystem alone: a 96% root disk on a
+server whose data disk is 20% full is a fail, even though the server averages
+about 30%. Days to full is the free space divided by the daily growth over the
+window; under 30 days is high. No CloudWatch agent disk metric (and no
+Prometheus `node_filesystem_*`) is `blocked: no filesystem metric`, not a pass.
+
+### 10A.2 NAT instance saturation (AWS-067)
+
+```bash
+set -eu
+aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+if R=$(aws_cli ec2 describe-route-tables --output json 2>/dev/null); then
+  printf '%s' "$R" | jq -r '[.RouteTables[]?.Routes[]? | select(.InstanceId and .DestinationCidrBlock == "0.0.0.0/0") | .InstanceId] | unique[]'
+else
+  echo "AWS-067 blocked: route tables not readable"
+fi
+```
+
+Expected: the instances that serve as NAT for a default route. For each, read
+`CPUUtilization`, `CPUCreditBalance` (burstable types) and `NetworkOut` over 14
+days. A credit balance that reaches zero, or CPU or network pinned at the
+instance's ceiling during busy hours, is the finding: all private traffic slows
+when it saturates. No NAT instance is `not-in-scope`. Running NAT instances
+instead of gateways is a sound cost choice; the check is only about size.
+
+### 10A.3 Backups for servers holding state (AWS-068)
+
+```bash
+set -eu
+aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+if P=$(aws_cli backup list-protected-resources --output json 2>/dev/null); then
+  printf '%s' "$P" | jq -r '"backup protected: \([.Results[]? | select(.ResourceType == "EC2" or .ResourceType == "EBS")] | length) EC2/EBS resources"'
+else
+  echo "AWS-068 backup read blocked"
+fi
+if D=$(aws_cli dlm get-lifecycle-policies --output json 2>/dev/null); then
+  printf '%s' "$D" | jq -r '"dlm policies: \([.Policies[]? | select(.State == "ENABLED")] | length) enabled"'
+else
+  echo "AWS-068 dlm read blocked"
+fi
+```
+
+Expected: servers that hold state (databases, queues, file stores on EC2) are
+protected by an AWS Backup plan or a DLM policy that targets their volumes.
+Neither, for a stateful server, is the finding. Stateless servers that an
+image or ASG rebuilds are `not-in-scope`. Both reads blocked is `blocked`.
+
+### 10A.4 GuardDuty runtime monitoring on EKS (AWS-069)
+
+```bash
+set -eu
+aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+if L=$(aws_cli guardduty list-detectors --output json 2>/dev/null); then
+  for d in $(printf '%s' "$L" | jq -r '.DetectorIds[]?'); do
+    if G=$(aws_cli guardduty get-detector --detector-id "$d" --output json 2>/dev/null); then
+      printf '%s' "$G" | jq -r '"guardduty \(.Status): " + ([.Features[]? | select(.Name | test("RUNTIME|EKS")) | "\(.Name)=\(.Status)"] | join(" "))'
+    else
+      echo "AWS-069 blocked: detector $d not readable"
+    fi
+  done
+else
+  echo "AWS-069 blocked: GuardDuty not readable"
+fi
+```
+
+Expected: where GuardDuty is enabled and EKS clusters exist, `RUNTIME_MONITORING`
+(or `EKS_RUNTIME_MONITORING`) is `ENABLED`. Off is the finding (threats inside
+pods go unseen). GuardDuty off entirely, or no EKS, is `not-in-scope` for this
+check. Turning it on has a cost; say so and leave the choice to the security
+owner.
+
+### 10A.5 Security Hub standards (AWS-070)
+
+```bash
+set -eu
+aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+if S=$(aws_cli securityhub get-enabled-standards --output json 2>/dev/null); then
+  printf '%s' "$S" | jq -r '"enabled standards: \([.StandardsSubscriptions[]? | select(.StandardsStatus == "READY")] | length)"'
+else
+  echo "AWS-070 blocked or Security Hub not enabled"
+fi
+```
+
+Expected: two or more ready standards (for example AWS Foundational Security
+Best Practices and CIS). One is a partial. Security Hub not enabled is
+`not-in-scope` here (AWS-053 covers Config); a denied read is `blocked`.
+
+### 10A.6 Budgets and anomaly monitors (AWS-071)
+
+```bash
+set -eu
+aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+ACCT=$(aws_cli sts get-caller-identity --query Account --output text)
+if B=$(aws_cli budgets describe-budgets --account-id "$ACCT" --region us-east-1 --output json 2>/dev/null); then
+  printf '%s' "$B" | jq -r '"budgets: \([.Budgets[]?] | length)"'
+else
+  echo "AWS-071 budgets read blocked"
+fi
+if A=$(aws_cli ce get-anomaly-monitors --region us-east-1 --output json 2>/dev/null); then
+  printf '%s' "$A" | jq -r '"anomaly monitors: \([.AnomalyMonitors[]?] | length)"'
+else
+  echo "AWS-071 anomaly monitor read blocked"
+fi
+```
+
+Expected: at least one budget with a notification and one cost anomaly
+monitor. With neither, a runaway cost is found on the invoice. Both are
+global and answer in us-east-1; the wrapper's `--region` is overridden on
+purpose. A denied read is `blocked`, never "none".
+
+### 10A.7 Cache memory pressure (AWS-072)
+
+```bash
+set -eu
+aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+if C=$(aws_cli elasticache describe-cache-clusters --output json 2>/dev/null); then
+  printf '%s' "$C" | jq -r '.CacheClusters[]? | "\(.CacheClusterId)\t\(.Engine)\t\(.CacheNodeType)"'
+else
+  echo "AWS-072 blocked: caches not readable"
+fi
+```
+
+Expected: for each cache, read `DatabaseMemoryUsagePercentage` (max) and
+`Evictions` (sum) over 14 days by `CacheClusterId`. Memory at or above 95% with
+evictions is the finding (data the application expects is being dropped);
+memory near 100% with zero evictions and an intended `allkeys-*` policy is a
+partial. Name the cache and its maximum.
+
+### 10A.8 EKS zone spread (AWS-073)
+
+```bash
+set -eu
+aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+if Z=$(aws_cli ec2 describe-availability-zones --output json 2>/dev/null); then
+  printf '%s' "$Z" | jq -r '"zones in region: \([.AvailabilityZones[]? | select(.ZoneType == "availability-zone" and .State == "available")] | length)"'
+fi
+for c in $(aws_cli eks list-clusters --output json 2>/dev/null | jq -r '.clusters[]?'); do
+  if I=$(aws_cli ec2 describe-instances --filters Name=instance-state-name,Values=running "Name=tag-key,Values=kubernetes.io/cluster/$c" --output json 2>/dev/null); then
+    printf '%s' "$I" | jq -r --arg c "$c" '"\($c): nodes by zone " + ([.Reservations[]?.Instances[]?.Placement.AvailabilityZone] | group_by(.) | map("\(.[0])=\(length)") | join(" "))'
+  else
+    echo "AWS-073 blocked: nodes of $c not readable"
+  fi
+done
+```
+
+Expected: nodes in at least three zones where the region has three or more. Two
+zones means losing one zone halves capacity and can leave quorum systems
+(Kafka, etcd-like stores) unable to elect. A cluster with no readable nodes is
+`blocked`.
+
+### 10A.9 Flow logs that can attribute traffic (AWS-074)
+
+Read `flow-logs.json` from section 4 (AWS-054). A VPC whose only flow log has
+`TrafficType=REJECT` cannot show who sent traffic, so a data-transfer or
+security question cannot be answered from it. That is a `low` finding where the
+team needs attribution (cost or security investigations); otherwise
+`not-in-scope`. Recording accepted traffic costs money: state it, and leave the
+choice to the owner.
 
 ## 11. Per-service coverage rows
 

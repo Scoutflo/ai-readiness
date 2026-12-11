@@ -103,6 +103,11 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
+**0.1.258** adds nine reliability checks to `audit-aws` (disk fullness per
+filesystem, NAT saturation, backups, GuardDuty on EKS, Security Hub, budgets,
+cache memory, EKS zone spread, flow logs) and points its cost list at
+`audit-cost`.
+
 **0.1.257** brings the cost audit to field depth: ranges with a stated rule,
 totals that tie to the rows, an approved scope and coverage grades, 31 new AWS
 and 6 new EKS cost checks, and one access request on day one.
