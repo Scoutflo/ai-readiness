@@ -951,6 +951,15 @@ PR; the live smoke against a real estate is a hard merge gate (`AGENTS.md`).
   `observed_monthly_spend`, `savings_pct_of_spend`, `unassessed_monthly_spend` and
   `unit_economics` with the types and arithmetic in `cost-schema.md`. Historical
   v1 artifacts may omit these fields; when present they are still validated.
+- **Field method (v0.1.257 and later):** every priced row carries
+  `savings_range` (low/realistic/stretch with a rule; an open decision counts
+  realistic 0), `figure_label`, `timing`, `decision`, `gate` and
+  `double_count_of`; `summary.savings_build_up` must tie to the counted rows,
+  `decisions_pending` must list exactly the open decisions, a `final` report
+  needs `scope_approved`, graded `scope_coverage` and a `revisions` freeze
+  record. The native headline total is unchanged; a duplicate row never
+  carries a native figure. Each `AWSOPT` check names its `COST-AWS` source
+  (audit-aws `aws-cost-checks.md` section 0).
 - **SSOT:** [report-standard/cost-schema.md](../report-standard/cost-schema.md);
   each provider's deep lane in `skills/audit-cost/references/<provider>-cost.md`.
 - **Guards:** `report-standard/check-cost.sh` (the money-integrity gate:
