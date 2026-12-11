@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.256
+
+`audit-cost` asks what the bill cannot tell it: your own cost tracker, every
+account that bills you, and changes already planned. AWS runs list other billed
+accounts as unassessed spend (`COST-AWS-026`) and show the provider's forecast
+(`COST-AWS-027`); both say `unknown` when the read fails. The report adds a
+forward view, double running during migrations, a decision list with owners and
+dates, and cost increases already coming. It states no commitment split, end date
+or per-resource billed cost that no source supplied. Cost Explorer charges per
+request; these checks make two.
+
 ## 0.1.255
 
 New skill `auto-rca-readiness`: a read-only, non-scored check to run before

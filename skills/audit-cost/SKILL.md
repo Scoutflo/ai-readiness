@@ -214,6 +214,30 @@ report. Scope exclusions are recorded before omitting rows, never silently trunc
 
 Read `~/.scoutflo/topology.json` `business_context` (environment, cost_sensitivity, critical_dependencies) and any saved `audit_scope`. Read the previous run's `findings.json` **from this target's own directory** (`$(dirname "$OUT")/<previous-date>/findings.json`) — under per-target nesting a flat `cost/<date>/` path finds nothing for a selected target, silently losing the trend and dedup seed. Read `./scoutflo-audits/correlation.json` if present — these seed the `deduplicated` annotation and the trend, and nothing else. If none exist, proceed with safe defaults (production / medium sensitivity); state it.
 
+### Ask for what the bill cannot tell you
+
+Before the deep reads, ask the customer three questions and record each answer, or
+"not provided", in the report's scope section:
+
+1. **Their own cost tracker or savings plan.** Many teams already run one, with
+   owners, dates and items marked done. Read it as declared context: reuse its
+   owners, decisions and dates, and do not re-report its work as new. Never copy
+   its dollar figures as native savings. Check every item it marks done against
+   the live estate and list "marked done, still present" on its own line, with
+   the resource and what you saw.
+2. **Every account or project that bills them.** Audit the ones in scope and list
+   each other one with its billed spend as unassessed (COST-AWS-026 for AWS).
+   An account the customer did not mention is still spend; it is never silently
+   out of scope.
+3. **Known changes ahead.** New workloads, approved increases, migrations still
+   running both platforms. These feed the forward view in Phase 4. Record them as
+   declared, with who said so.
+
+- ❌ Audit one account, report savings against its bill, and learn later that other
+  accounts existed and the team's own tracker already covered many of the items.
+- ✅ Ask on day one, reuse the tracker's owners and done items, verify the done
+  claims live, and name every account you did not read.
+
 ## Phase 2: Per-provider deep cost checks
 
 For each **configured and in-scope** provider, run its catalog. Each reference is the runnable, read-only command set with per-resource output shape, the native-dollar-vs-presence-fact split, and the forbidden-command list:
@@ -259,6 +283,37 @@ price, before your discounts", and never add it to the savings total — `check-
 report that does. Every finding carrying a measured ratio states its `basis` (`p95 over 7d`,
 `max over 7d`, `snapshot <ts>`), and a single finding never mixes a window with a snapshot: split
 them, so a point-in-time reading is never read as a sustained trend.
+
+### Make the report usable by the people who pay the bill
+
+A savings list answers "what could we cut". Finance asks "when does the bill drop,
+by how much, and who has to decide". Add these to the report; each uses data the
+run already read or the customer declared, and none invents a figure:
+
+- **Billed cost beside each opportunity.** Show the resource's billed cost for the
+  last full month only when the cost and usage report or the billing export
+  provides it; otherwise write `not available`. Never scale a shorter window to a
+  month (Cost Explorer resource-level data covers only 14 days). Label any figure
+  built from list price × hours as indicative.
+- **Cash now versus absorbed by a commitment.** When a Savings Plan or reserved
+  capacity covers the usage, removing it may not lower the bill until the
+  commitment is resized or ends. Mark each affected opportunity "may be absorbed by
+  a commitment", citing the coverage and utilization reads (COST-AWS-010…012), which
+  are account-level. Keep the total unsplit unless the provider or the customer
+  supplies the split, and give an end date only from the customer or a commitment
+  inventory read; otherwise write `end date unknown`.
+- **Forward view.** Put the provider's own forecast (COST-AWS-027 for AWS) beside
+  the declared changes from Phase 1, so the reader sees the expected bill as well
+  as the saving. Growth can cancel a saving; say so when it does.
+- **Double running during a migration.** When an old and a new platform both run,
+  list the legacy resources still billed and the retirement step that ends each.
+  This is often the largest lever, and it belongs at the top, not in a "later" row.
+- **Decision ledger.** For every opportunity that waits on a decision, show the
+  decision, who decides, the date it is needed by and the billed spend it holds.
+  Take owners and dates from the customer or their tracker; write "to name" when
+  none is given. A ledger moves people faster than an owner column.
+- **Cost increases already coming.** List approved or requested increases (a larger
+  disk, a new environment) as their own lines. Never net them against savings.
 
 ```bash
 set -eu

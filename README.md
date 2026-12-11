@@ -103,6 +103,11 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
+**0.1.256** makes the cost audit useful to whoever pays the bill: it asks for your
+own cost tracker and every billed account, shows other accounts as unassessed
+spend, adds the provider's forecast, and lists the decisions waiting, with owners
+and dates.
+
 **0.1.255** adds `/scoutflo:auto-rca-readiness`: before you turn Scoutflo
 Auto-RCA on, it warns about alerts that will not group into one case and run/skip
 policies that can never match. Prometheus, Grafana and Sentry reads are proven
