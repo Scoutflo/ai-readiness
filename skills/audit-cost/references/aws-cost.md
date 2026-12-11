@@ -90,7 +90,7 @@ Targeting these at `ap-south-2` hits a non-existent endpoint and fails. **Comput
 | COST-AWS-023 | Previous-generation instance families | EC2 `describe-instances` | None (presence fact) |
 | COST-AWS-024 | Idle NAT gateways (zero bytes N days) | EC2 `describe-nat-gateways` + CloudWatch `get-metric-statistics` | None (presence fact) |
 | COST-AWS-025 | Cost-optimization enablement gap (rightsizing is blind) | `compute-optimizer get-enrollment-status` + `cost-optimization-hub list-enrollment-statuses` | None (enablement action) — surfaces not-enrolled as ONE actionable, free-to-fix finding, not just an `excluded` reason on seven other checks |
-| COST-AWS-026 | Billed accounts outside the audited scope | Cost Explorer `get-cost-and-usage` grouped by `LINKED_ACCOUNT` (payer view) or Organizations `list-accounts` | Billed spend per account — reported as **unassessed spend**, never as savings |
+| COST-AWS-026 | Billed accounts outside the audited scope | Cost Explorer `get-cost-and-usage` grouped by `LINKED_ACCOUNT` (payer view) | Billed spend per account — reported as **unassessed spend**, never as savings |
 | COST-AWS-027 | Forward bill forecast | Cost Explorer `get-cost-forecast` | Provider forecast — context for the forward view, **not** summed into savings |
 
 ## 4. Doctor-probe dependency (which cost scope each check needs)
@@ -137,7 +137,7 @@ The scope split, so a partial block excludes only what it must rather than the w
 
 ## 5. Read-only verbs used (the whole surface)
 
-`sts get-caller-identity`; `compute-optimizer get-enrollment-status` / `get-ec2-instance-recommendations` / `get-rds-database-recommendations` / `get-lambda-function-recommendations` / `get-auto-scaling-group-recommendations` / `get-ebs-volume-recommendations` / `get-ecs-service-recommendations` / `get-idle-recommendations`; `ce get-savings-plans-purchase-recommendation` / `get-reservation-purchase-recommendation` / `get-savings-plans-coverage` / `get-reservation-coverage` / `get-savings-plans-utilization` / `get-reservation-utilization` / `get-anomalies` / `get-anomaly-monitors` / `get-cost-and-usage` / `get-cost-forecast`; `organizations list-accounts` (optional, when the principal may read it); `cost-optimization-hub list-enrollment-statuses` / `list-recommendations` / `list-recommendation-summaries`; `support describe-trusted-advisor-checks` / `describe-trusted-advisor-check-result`; `ec2 describe-volumes` / `describe-addresses` / `describe-instances` / `describe-snapshots` / `describe-nat-gateways`; `rds describe-db-snapshots`; `elbv2 describe-load-balancers`; `cloudwatch get-metric-statistics`; `s3api list-buckets` / `get-bucket-lifecycle-configuration` / `list-objects-v2` / `get-bucket-location`. Every one is a `get-*`/`describe-*`/`list-*` read. Nothing here writes.
+`sts get-caller-identity`; `compute-optimizer get-enrollment-status` / `get-ec2-instance-recommendations` / `get-rds-database-recommendations` / `get-lambda-function-recommendations` / `get-auto-scaling-group-recommendations` / `get-ebs-volume-recommendations` / `get-ecs-service-recommendations` / `get-idle-recommendations`; `ce get-savings-plans-purchase-recommendation` / `get-reservation-purchase-recommendation` / `get-savings-plans-coverage` / `get-reservation-coverage` / `get-savings-plans-utilization` / `get-reservation-utilization` / `get-anomalies` / `get-anomaly-monitors` / `get-cost-and-usage` / `get-cost-forecast`; `cost-optimization-hub list-enrollment-statuses` / `list-recommendations` / `list-recommendation-summaries`; `support describe-trusted-advisor-checks` / `describe-trusted-advisor-check-result`; `ec2 describe-volumes` / `describe-addresses` / `describe-instances` / `describe-snapshots` / `describe-nat-gateways`; `rds describe-db-snapshots`; `elbv2 describe-load-balancers`; `cloudwatch get-metric-statistics`; `s3api list-buckets` / `get-bucket-lifecycle-configuration` / `list-objects-v2` / `get-bucket-location`. Every one is a `get-*`/`describe-*`/`list-*` read. Nothing here writes.
 
 ## 6. Compute Optimizer rightsizing (COST-AWS-001 … 006)
 
@@ -747,6 +747,8 @@ done
 
 ## 14b. Accounts outside the scope and the forward forecast (COST-AWS-026, 027)
 
+Cost Explorer charges for each API request (USD 0.01 at the time of writing; check AWS pricing). This block makes two.
+
 ```bash
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done
@@ -775,30 +777,41 @@ AWS_ID=$(if [ -n "$AWS_PROFILE_CFG" ]; then aws --profile "$AWS_PROFILE_CFG" --r
 printf '%s' "$AWS_ID" | jq -e --arg expected "$AWS_ACCOUNT_CFG" '.Account and ($expected == "" or .Account == $expected)' >/dev/null || { echo "AWS identity differs from aws.account_id; stop"; exit 1; }
 FIRST="$(date -u +%Y-%m-01)"
 PREV="$(date -u -v-1m +%Y-%m-01 2>/dev/null || date -u -d "$FIRST -1 month" +%Y-%m-01)"
-NEXT="$(date -u -v+1m +%Y-%m-01 2>/dev/null || date -u -d "$FIRST +1 month" +%Y-%m-01)"
-END3="$(date -u -v+3m +%Y-%m-01 2>/dev/null || date -u -d "$FIRST +3 month" +%Y-%m-01)"
+TODAY="$(date -u +%Y-%m-%d)"   # AWS refuses a forecast that starts after today
+END4="$(date -u -v1d -v+4m +%Y-%m-01 2>/dev/null || date -u -d "$FIRST +4 month" +%Y-%m-01)"
 
 # COST-AWS-026 every account billed last month. From a member account this lists only
 # that account: record "payer view not available" rather than "no other accounts".
-ce_cli get-cost-and-usage --time-period "Start=$PREV,End=$FIRST" --granularity MONTHLY \
-  --metrics UnblendedCost --group-by Type=DIMENSION,Key=LINKED_ACCOUNT --output json \
-  | jq '[.ResultsByTime[].Groups[] | {account: .Keys[0], billed_usd: (.Metrics.UnblendedCost.Amount|tonumber)}]' \
-  || echo "COST-AWS-026 unknown: linked-account read denied"
+# Capture first, then parse: `aws ... | jq || ...` would hide a failed read.
+if R=$(ce_cli get-cost-and-usage --time-period "Start=$PREV,End=$FIRST" --granularity MONTHLY \
+  --metrics UnblendedCost --group-by Type=DIMENSION,Key=LINKED_ACCOUNT --output json) && [ -n "$R" ]; then
+  printf '%s' "$R" | jq -r '[.ResultsByTime[].Groups[] | {account: .Keys[0], billed_usd: (.Metrics.UnblendedCost.Amount|tonumber)}] as $a
+    | if ($a | length) == 0 then "COST-AWS-026 unknown: no account rows returned" else ($a | tojson) end,
+      (if .NextPageToken then "COST-AWS-026 partial: more accounts than one page returns" else empty end)'
+else
+  echo "COST-AWS-026 unknown: linked-account read failed"
+fi
 
-# COST-AWS-027 the provider's own forecast for the next three months (context, never savings).
-ce_cli get-cost-forecast --time-period "Start=$NEXT,End=$END3" --granularity MONTHLY \
-  --metric UNBLENDED_COST --output json \
-  | jq '[.ForecastResultsByTime[] | {month: .TimePeriod.Start, forecast_usd: (.MeanValue|tonumber)}]' \
-  || echo "COST-AWS-027 unknown: forecast read denied"
+# COST-AWS-027 the provider's own forecast: the current month (the request starts today), then three full months.
+if F=$(ce_cli get-cost-forecast --time-period "Start=$TODAY,End=$END4" --granularity MONTHLY \
+  --metric UNBLENDED_COST --output json) && [ -n "$F" ]; then
+  printf '%s' "$F" | jq -c '[.ForecastResultsByTime[] | {from: .TimePeriod.Start, to: .TimePeriod.End, forecast_usd: (.MeanValue|tonumber)}]'
+else
+  echo "COST-AWS-027 unknown: forecast read failed"
+fi
 ```
 
-**Expected & failure meaning.** COST-AWS-026: every account other than the audited
-one is listed with its billed amount as **unassessed spend**, beside the savings
-headline. A single row means either one account or a member-account view; the run
-cannot tell which, so ask the customer (SKILL.md, Phase 1 questions) and record the
-answer. COST-AWS-027: the forecast is the provider's figure and goes in the forward
-view next to the customer's declared changes; it is never added to or netted against
-savings. A denied read is `unknown`, never zero.
+**Expected & failure meaning.** Both are report context, not `findings[]` rows.
+COST-AWS-026: every account other than the audited one goes in
+`unassessed_monthly_spend` with its billed amount, beside the savings headline.
+A single row means either one account or a member-account view; the run cannot
+tell which, so ask the customer (SKILL.md, Phase 1 questions) and record the
+answer. `UnblendedCost` includes credits and refunds, so a credited account can
+look near zero. COST-AWS-027: the forecast is the provider's figure. The first
+row is the current month, requested from today, so never present it as a full
+month's forecast. It goes in the forward view next to the
+customer's declared changes and is never added to or netted against savings. A
+failed, empty or partial read is `unknown`, never zero.
 
 ## 15. Rendering the AWS cost section
 

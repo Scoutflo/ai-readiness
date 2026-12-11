@@ -233,8 +233,8 @@ Before the deep reads, ask the customer three questions and record each answer, 
    running both platforms. These feed the forward view in Phase 4. Record them as
    declared, with who said so.
 
-- ❌ Audit one account, report savings against its bill, and learn later that a
-  second account and an internal tracker existed and half the items were already done.
+- ❌ Audit one account, report savings against its bill, and learn later that other
+  accounts existed and the team's own tracker already covered many of the items.
 - ✅ Ask on day one, reuse the tracker's owners and done items, verify the done
   claims live, and name every account you did not read.
 
@@ -291,14 +291,17 @@ by how much, and who has to decide". Add these to the report; each uses data the
 run already read or the customer declared, and none invents a figure:
 
 - **Billed cost beside each opportunity.** Show the resource's billed cost for the
-  last full month from the billing source (Cost Explorer by resource, the cost and
-  usage report, or the billing export) next to the saving. Label any figure built
-  from list price × hours as indicative.
+  last full month only when the cost and usage report or the billing export
+  provides it; otherwise write `not available`. Never scale a shorter window to a
+  month (Cost Explorer resource-level data covers only 14 days). Label any figure
+  built from list price × hours as indicative.
 - **Cash now versus absorbed by a commitment.** When a Savings Plan or reserved
-  capacity covers the usage, removing it lowers the bill only on the part above the
-  commitment until the commitment is resized or ends. Split the total into "lowers
-  the bill now" and "absorbed until <commitment end or rebalance>", using the
-  coverage and utilization reads (COST-AWS-010…012). Name the end date.
+  capacity covers the usage, removing it may not lower the bill until the
+  commitment is resized or ends. Mark each affected opportunity "may be absorbed by
+  a commitment", citing the coverage and utilization reads (COST-AWS-010…012), which
+  are account-level. Keep the total unsplit unless the provider or the customer
+  supplies the split, and give an end date only from the customer or a commitment
+  inventory read; otherwise write `end date unknown`.
 - **Forward view.** Put the provider's own forecast (COST-AWS-027 for AWS) beside
   the declared changes from Phase 1, so the reader sees the expected bill as well
   as the saving. Growth can cancel a saving; say so when it does.
