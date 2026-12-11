@@ -92,6 +92,11 @@ Targeting these at `ap-south-2` hits a non-existent endpoint and fails. **Comput
 | COST-AWS-025 | Cost-optimization enablement gap (rightsizing is blind) | `compute-optimizer get-enrollment-status` + `cost-optimization-hub list-enrollment-statuses` | None (enablement action) — surfaces not-enrolled as ONE actionable, free-to-fix finding, not just an `excluded` reason on seven other checks |
 | COST-AWS-026 | Billed accounts outside the audited scope | Cost Explorer `get-cost-and-usage` grouped by `LINKED_ACCOUNT` (payer view) | Billed spend per account — reported as **unassessed spend**, never as savings |
 | COST-AWS-027 | Forward bill forecast | Cost Explorer `get-cost-forecast` | Provider forecast — context for the forward view, **not** summed into savings |
+| COST-AWS-028 … 035 | Billing and governance: reseller or partner billing, cash split under a commitment, Database Savings Plans, payer view, guardrails, tag coverage, business view, our own platform's footprint | See [aws-cost-billing.md](aws-cost-billing.md) | Measured or provider-quoted, per row; see that file |
+| COST-AWS-036 … 041 | Servers and EKS capacity: memory-aware rightsizing, non-production schedules, surplus credits, price-list family moves, nodes by provisioner, Graviton | See [aws-cost-compute.md](aws-cost-compute.md) | Provider-quoted or estimated, per row |
+| COST-AWS-042 … 048 | Disks, snapshots and S3: per-filesystem fullness, gp3 above baseline, image-owned snapshots, old versions, incomplete uploads, small objects, request and KMS charges | See [aws-cost-storage.md](aws-cost-storage.md) | Measured or estimated; old versions are lower bounds |
+| COST-AWS-049 … 053 | Databases, caches and CloudWatch: I/O share, database shape, support-end calendar, log groups, metrics and alarms | See [aws-cost-data.md](aws-cost-data.md) | Measured; support-end surcharges are negative rows |
+| COST-AWS-054 … 058 | Security services (behind security sign-off), cross-zone transfer, flow-log attribution, fixed network charges, small services | See [aws-cost-platform.md](aws-cost-platform.md) | Measured or estimated; security rows are open decisions |
 
 ## 4. Doctor-probe dependency (which cost scope each check needs)
 
@@ -130,14 +135,14 @@ The scope split, so a partial block excludes only what it must rather than the w
 | Scope group | Checks that need it | Probe / enrollment | On missing scope |
 | --- | --- | --- | --- |
 | Compute Optimizer enrolled | COST-AWS-001…007 | `compute-optimizer get-enrollment-status` returns `Active` | Those seven report `excluded, reason: "Compute Optimizer not enrolled"` — never a CPU-percent estimate |
-| Cost Explorer (`ce:Get*`) | COST-AWS-008…012, 015, 026, 027 | `ce get-savings-plans-coverage` for a 1-day window succeeds | Those report `excluded, reason: "ce:Get* denied or Cost Explorer not enabled"` |
+| Cost Explorer (`ce:Get*`) | COST-AWS-008…012, 015, 026…031, 033, 034, 049, 053…055, 057 (the Cost Explorer reads) | `ce get-savings-plans-coverage` for a 1-day window succeeds | Those report `excluded, reason: "ce:Get* denied or Cost Explorer not enabled"` |
 | Cost Optimization Hub enrolled | COST-AWS-013 | `cost-optimization-hub list-enrollment-statuses` shows `Active` | `excluded, reason: "Cost Optimization Hub not enrolled"` |
 | Trusted Advisor (`support:*`, Business/Enterprise) | COST-AWS-014 | `support describe-trusted-advisor-checks` succeeds | `excluded, reason: "Trusted Advisor requires Business or Enterprise support"` |
-| Plain `Describe*`/`Get*`/`List*` (already in the reliability probe) | COST-AWS-016…024 | covered by the base AWS doctor probe | run even when the cost scopes above are missing — state the split explicitly, never exclude the whole phase for a partial block |
+| Plain `Describe*`/`Get*`/`List*` (already in the reliability probe) | COST-AWS-016…024, 036…058 (except the Cost Explorer reads inside them) | covered by the base AWS doctor probe | run even when the cost scopes above are missing — state the split explicitly, never exclude the whole phase for a partial block |
 
 ## 5. Read-only verbs used (the whole surface)
 
-`sts get-caller-identity`; `compute-optimizer get-enrollment-status` / `get-ec2-instance-recommendations` / `get-rds-database-recommendations` / `get-lambda-function-recommendations` / `get-auto-scaling-group-recommendations` / `get-ebs-volume-recommendations` / `get-ecs-service-recommendations` / `get-idle-recommendations`; `ce get-savings-plans-purchase-recommendation` / `get-reservation-purchase-recommendation` / `get-savings-plans-coverage` / `get-reservation-coverage` / `get-savings-plans-utilization` / `get-reservation-utilization` / `get-anomalies` / `get-anomaly-monitors` / `get-cost-and-usage` / `get-cost-forecast`; `cost-optimization-hub list-enrollment-statuses` / `list-recommendations` / `list-recommendation-summaries`; `support describe-trusted-advisor-checks` / `describe-trusted-advisor-check-result`; `ec2 describe-volumes` / `describe-addresses` / `describe-instances` / `describe-snapshots` / `describe-nat-gateways`; `rds describe-db-snapshots`; `elbv2 describe-load-balancers`; `cloudwatch get-metric-statistics`; `s3api list-buckets` / `get-bucket-lifecycle-configuration` / `list-objects-v2` / `get-bucket-location`. Every one is a `get-*`/`describe-*`/`list-*` read. Nothing here writes.
+`sts get-caller-identity`; `compute-optimizer get-enrollment-status` / `get-ec2-instance-recommendations` / `get-rds-database-recommendations` / `get-lambda-function-recommendations` / `get-auto-scaling-group-recommendations` / `get-ebs-volume-recommendations` / `get-ecs-service-recommendations` / `get-idle-recommendations`; `ce get-savings-plans-purchase-recommendation` / `get-reservation-purchase-recommendation` / `get-savings-plans-coverage` / `get-reservation-coverage` / `get-savings-plans-utilization` / `get-reservation-utilization` / `get-anomalies` / `get-anomaly-monitors` / `get-cost-and-usage` / `get-cost-forecast`; `cost-optimization-hub list-enrollment-statuses` / `list-recommendations` / `list-recommendation-summaries`; `support describe-trusted-advisor-checks` / `describe-trusted-advisor-check-result`; `ec2 describe-volumes` / `describe-addresses` / `describe-instances` / `describe-snapshots` / `describe-nat-gateways`; `rds describe-db-snapshots`; `elbv2 describe-load-balancers`; `cloudwatch get-metric-statistics`; `s3api list-buckets` / `get-bucket-lifecycle-configuration` / `list-objects-v2` / `get-bucket-location`. Every one is a `get-*`/`describe-*`/`list-*` read. Nothing here writes. The per-area files (section 17) add their own read verbs, each listed in that file's catalog with its IAM action; they follow the same rule.
 
 ## 6. Compute Optimizer rightsizing (COST-AWS-001 … 006)
 
@@ -839,3 +844,105 @@ This catalog is read-only. The following mutating verbs must **never** run under
 - **Anomaly / autoscaling / lambda config:** `ce create-anomaly-monitor`, `ce create-anomaly-subscription`, `ce update-anomaly-monitor`, `autoscaling update-auto-scaling-group`, `autoscaling set-desired-capacity`, `lambda update-function-configuration`.
 
 If any recommendation warrants action, the finding's remediation pointer sends the reader to `setup-aws#plan-cost-optimizations`; the audit itself never changes a live resource, not even a "harmless" gp3 conversion or snapshot deletion.
+
+## 17. Per-area files (COST-AWS-028 … 058)
+
+The field method splits the newer checks by area, so a reader opens only the
+area being researched. Each file carries its blocks, the IAM actions, what a
+clean result looks like and its own forbidden commands. Every block binds the
+configured target exactly as this file does, and test 31 runs them all.
+
+| Area (SKILL.md scope table) | File |
+| --- | --- |
+| 1, 11, 12, 13 Billing, governance, own platform, business view | [aws-cost-billing.md](aws-cost-billing.md) |
+| 2, 3 Servers and EKS capacity | [aws-cost-compute.md](aws-cost-compute.md), plus [kubernetes-cost.md](kubernetes-cost.md) COST-K8S-012 … 017 |
+| 4, 5 Disks, snapshots, S3 | [aws-cost-storage.md](aws-cost-storage.md) |
+| 6, 7 Databases, caches, CloudWatch | [aws-cost-data.md](aws-cost-data.md) |
+| 8, 9, 10 Security services, network, small services | [aws-cost-platform.md](aws-cost-platform.md) |
+
+## 18. Standing limits (print them in every report)
+
+Say these in the report's limits section whenever they apply; never fill them
+with a guess.
+
+- **Payer view.** A member account cannot see the payer's bill, other
+  accounts or how a commitment is shared. If `organizations describe-organization`
+  is denied, the account list is `unknown`, never "single account".
+- **Reseller billing.** Under a reseller or partner, Cost Explorer may show
+  list price, not the invoice. Ask the reseller for the invoice and commitments
+  (COST-AWS-028).
+- **Search-cluster settings.** Index and retention settings inside
+  Elasticsearch or OpenSearch need a login to the cluster; the AWS API shows
+  only the domain.
+- **Private EKS endpoints.** A cluster with no public endpoint needs a runner
+  inside the VPC; see [kubernetes-cost.md](kubernetes-cost.md) "Private
+  clusters". Without one, the EKS workload checks are `not run`.
+- **Cost per request.** Needs a request-volume source (load balancer metrics,
+  APM). Without it, the business view stops at cost per product.
+- **Windows.** If a metrics source returned fewer days than asked, state the
+  real window.
+
+## 19. Figure labels in the money view
+
+Every priced row carries `figure_label` (see
+[cost-schema.md](../../../report-standard/cost-schema.md#field-method-toolkit_version-01257-and-later)):
+`provider-quoted` for a figure copied from an AWS recommendation API,
+`measured` for a figure read from the bill, `estimated` for a price-list
+calculation (with the Price List read date). Only `provider-quoted` rows feed
+the native savings total in section 15; the build-up in the field method
+carries all three, labelled.
+
+## 20. The read package: one sealed request on day one
+
+Ask for all the access once, on day 0, before collecting anything: one
+read-only policy, with an end date, that the customer validates, simulates,
+applies and can roll back themselves. Ask for advisor enrollment (Compute
+Optimizer, Cost Optimization Hub) in the same message, because it takes about
+a day to produce recommendations. We never apply anything in a customer
+account.
+
+**What the policy covers.** The AWS managed `ReadOnlyAccess` plus
+`ViewOnlyAccess` cover most describes. On top, one inline policy grants the
+cost reads they lack:
+
+- Billing and commitments: `ce:Get*`, `ce:Describe*`, `ce:List*`,
+  `savingsplans:Describe*`, `budgets:ViewBudget`, `budgets:Describe*`,
+  `cur:DescribeReportDefinitions`, `bcm-data-exports:ListExports`,
+  `bcm-data-exports:GetExport`, `pricing:GetProducts`,
+  `pricing:DescribeServices`, `organizations:DescribeOrganization`,
+  `organizations:ListAccounts`.
+- Advisors: `compute-optimizer:Get*`, `compute-optimizer:Describe*`,
+  `cost-optimization-hub:List*`, `cost-optimization-hub:Get*`,
+  `trustedadvisor:List*`, `trustedadvisor:Get*`,
+  `support:DescribeTrustedAdvisorChecks`,
+  `support:DescribeTrustedAdvisorCheckResult`.
+- Storage: `s3:ListBucketVersions`, `s3:ListBucketMultipartUploads`,
+  `s3:GetLifecycleConfiguration`, `s3:GetBucketVersioning`,
+  `s3:GetEncryptionConfiguration`, `s3:GetIntelligentTieringConfiguration`,
+  `s3:GetInventoryConfiguration`, `s3:GetStorageLensConfiguration`,
+  `s3:ListStorageLensConfigurations`, `dlm:Get*`, `backup:List*`,
+  `backup:Describe*`.
+- Security services, read only: `guardduty:Get*`, `guardduty:List*`,
+  `inspector2:Get*`, `inspector2:List*`, `inspector2:BatchGetAccountStatus`,
+  `securityhub:Get*`, `securityhub:Describe*`, `securityhub:List*`,
+  `ecr:GetLifecyclePolicy`, `ecr:GetRegistryScanningConfiguration`.
+- Explicitly **denied**, even if a managed policy allows it:
+  `secretsmanager:GetSecretValue`, `ssm:GetParameter*` with decryption,
+  `kms:Decrypt`, `s3:GetObject`, `dynamodb:GetItem`, `dynamodb:Query`,
+  `dynamodb:Scan`, `logs:GetLogEvents`, `logs:FilterLogEvents`,
+  `logs:StartQuery`. Sizes and counts only; never contents.
+- A `DateLessThan` condition on `aws:CurrentTime` ends the access on the
+  agreed date.
+
+**What the customer runs, in order.** Each step prints its result, and the
+customer sends us the final line:
+
+1. `aws accessanalyzer validate-policy --policy-type IDENTITY_POLICY --policy-document file://cost-read.json` — expect no `ERROR` or `SECURITY_WARNING` findings.
+2. `aws iam simulate-custom-policy --policy-input-list file://cost-read.json --action-names ce:GetCostAndUsage s3:ListBucketVersions secretsmanager:GetSecretValue s3:GetObject` — expect `allowed` for the reads and `explicitDeny` for the two content reads.
+3. `shasum -a 256 cost-read.json` — compare with the hash we sent, so the file is the one we reviewed.
+4. Apply: attach the policy to the read role we use (their change, their console or CLI).
+5. Rollback, kept with the request: detach and delete the policy.
+6. Expected line to send back: `PASS cost-read policy <sha256> validated, simulated, attached, ends <date>`.
+
+Billing-console pages that need the root user or a payer account are listed
+as a standing limit (section 18), not requested.

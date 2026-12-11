@@ -95,6 +95,113 @@ jq -e '
       .estimated_monthly_savings_usd == null and .indicative_monthly_usd == null)
 ' "$F" >/dev/null 2>&1 || fail "spend/unit-economics contract: show sourced inputs, reconcile USD percentage and unit quotients, disclose unassessed targets, and never price COST-UNIT findings"
 
+# 1b. FIELD METHOD (0.1.257+). A field audit showed four failure classes the
+#     native-only total could not catch: totals that drifted from the rows across
+#     five versions, a realistic case that counted savings still waiting on a
+#     decision, rows that double-counted each other, and a first pass sold as a
+#     report before anyone approved its scope. Required on new files; validated
+#     whenever present on older ones.
+if [ "$version_ok" = true ]; then
+  method=$(jq -r '.toolkit_version | split("-")[0] | split("+")[0] | split(".") | map(tonumber) | . >= [0,1,257]' "$F")
+  if [ "$method" = true ]; then
+    for k in report_status scope_approved scope_coverage savings_build_up decisions_pending reliability_risks; do
+      jq -e --arg k "$k" '.summary | has($k)' "$F" >/dev/null 2>&1 || fail "missing required field-method summary field: $k (0.1.257+; use null or [] where the schema allows)"
+    done
+    miss="$(jq -r '.findings[] | select((has("savings_range") and has("figure_label") and has("timing") and has("decision") and has("gate") and has("double_count_of")) | not) | .id // "?"' "$F")"
+    [ -z "$miss" ] || fail "findings missing field-method keys (savings_range, figure_label, timing, decision, gate, double_count_of; null allowed): $(echo "$miss" | tr '\n' ' ')"
+  fi
+fi
+FM=$(jq -r '
+  def text: type == "string" and test("\\S");
+  def num: type == "number" and isfinite;
+  def near($a; $b): (($a - $b) | fabs) <= 0.01;
+  def range_ok: type == "object" and (.low|num) and (.realistic|num) and (.stretch|num)
+     and .low <= .realistic and .realistic <= .stretch and .currency == "USD";
+  . as $r
+  | [ .findings[] | . as $x
+      | (if has("savings_range") and .savings_range != null then
+           (if (.savings_range | range_ok) | not then "\(.id): savings_range needs USD low <= realistic <= stretch" else empty end),
+           (if (.figure_label | IN("provider-quoted","measured","estimated")) | not then "\(.id): figure_label must be provider-quoted, measured or estimated" else empty end),
+           (if (.timing | IN("this-quarter","behind-commitment","behind-retirement")) | not then "\(.id): timing must be this-quarter, behind-commitment or behind-retirement" else empty end),
+           (if (.savings_range.rule | IN("midpoint","single-figure","open-decision")) | not then "\(.id): savings_range.rule must be midpoint, single-figure or open-decision" else empty end),
+           (if .savings_range.rule == "midpoint" and (near(.savings_range.realistic; (.savings_range.low + .savings_range.stretch) / 2) | not) then "\(.id): realistic must be the midpoint of low and stretch (half of an up-to figure is the midpoint of 0 and it)" else empty end),
+           (if .savings_range.rule == "single-figure" and ((.savings_range.low == .savings_range.realistic and .savings_range.realistic == .savings_range.stretch) | not) then "\(.id): a single-figure row has low = realistic = stretch" else empty end),
+           (if (.decision != null and .decision.status == "open") != (.savings_range.rule == "open-decision") then "\(.id): a row behind an open decision uses rule open-decision, and only such a row does" else empty end),
+           (if .savings_range.rule == "open-decision" and .savings_range.realistic != 0 then "\(.id): realistic must be 0 while the decision is open" else empty end),
+           (if .estimated_monthly_savings_usd != null and .figure_label != "provider-quoted" then "\(.id): a provider-native figure is labelled provider-quoted" else empty end),
+           (if .figure_label == "provider-quoted" and .estimated_monthly_savings_usd == null then "\(.id): provider-quoted needs the native figure in estimated_monthly_savings_usd" else empty end),
+           (if (.gate == null or (.gate | text)) | not then "\(.id): gate names the recorded rule the action waits on, or is null" else empty end)
+         elif (has("savings_range") and (.estimated_monthly_savings_usd != null or (.indicative_monthly_usd // null) != null)) then
+           "\(.id): a finding with a dollar figure needs a savings_range"
+         else empty end),
+        (if has("decision") and .decision != null then
+           (if ((.decision.question|text) and (.decision.owner|text) and (.decision.due|text) and (.decision.status | IN("open","decided"))) | not then "\(.id): decision needs question, owner, due and status open|decided" else empty end)
+         else empty end),
+        (if (.double_count_of // null) != null then
+           (if .double_count_of == .id or ([$r.findings[] | select(.id == $x.double_count_of and (.savings_range // null) != null and (.double_count_of // null) == null)] | length) != 1
+            then "\(.id): double_count_of must name another priced row that is itself counted" else empty end)
+         else empty end)
+    ]
+  + ( if (.summary | has("savings_build_up")) and .summary.savings_build_up != null then
+        .summary.savings_build_up as $b
+        | [ .findings[] | select((.savings_range // null) != null and (.double_count_of // null) == null) ] as $rows
+        | def tot($xs; $k): [$xs[] | .savings_range[$k]] | add // 0;
+          [ (if $b.currency != "USD" then "savings_build_up.currency must be USD" else empty end),
+            (if $b.rows != ($rows|length) then "savings_build_up.rows=\($b.rows) but \($rows|length) priced rows are counted" else empty end),
+            (if $b.duplicates_excluded != ([.findings[] | select((.double_count_of // null) != null)] | length) then "savings_build_up.duplicates_excluded does not match the rows marked double_count_of" else empty end),
+            ( ["low","realistic","stretch"][] as $k
+              | (if (near($b[$k]; tot($rows; $k)) | not) then "savings_build_up.\($k)=\($b[$k]) does not tie to the rows (\(tot($rows; $k)))" else empty end),
+                ( ["this-quarter","behind-commitment","behind-retirement"][] as $t
+                  | ($t | gsub("-"; "_")) as $tk
+                  | (if (near(($b.by_timing[$tk][$k] // "missing" | if type=="number" then . else -1e18 end); tot([$rows[] | select(.timing == $t)]; $k)) | not)
+                     then "savings_build_up.by_timing.\($tk).\($k) does not tie to its rows" else empty end) ) ),
+            (if $b.target_monthly_bill != null and ((($b.target_monthly_bill.amount|num) and ($b.target_monthly_bill.basis|text)) | not) then "target_monthly_bill needs an amount and a basis" else empty end)
+          ]
+      else [] end )
+  + ( if ([.findings[] | select(.savings_range != null)] | length) > 0 and ((.summary.savings_build_up | type) != "object")
+      then ["savings_build_up must be an object when any finding carries a savings_range"] else [] end )
+  + [ .findings[] | select(.double_count_of != null and .estimated_monthly_savings_usd != null)
+      | "\(.id): a duplicate row (double_count_of) must not carry estimated_monthly_savings_usd, or the native total counts it twice" ]
+  + ( if (.summary | has("decisions_pending")) then
+        ([.findings[] | select((.decision // null) != null and .decision.status == "open") | .id] | sort) as $open
+        | [ (if (.summary.decisions_pending | type) != "array" then "decisions_pending must be an array" else empty end),
+            (if ([.summary.decisions_pending[]?.finding_id] | sort) != $open then "decisions_pending must list exactly the findings with an open decision" else empty end),
+            ( .summary.decisions_pending[]? | . as $d
+              | ([$r.findings[] | select(.id == $d.finding_id)][0]) as $f
+              | (if (($d.question|text) and ($d.owner|text) and ($d.due|text)) | not then "decisions_pending \($d.finding_id): needs question, owner and due" else empty end),
+                (if $f != null and $f.savings_range != null and (near($d.holds_monthly_usd; $f.savings_range.stretch) | not) then "decisions_pending \($d.finding_id): holds_monthly_usd must equal the row stretch" else empty end) ) ]
+      else [] end )
+  + ( if (.summary | has("report_status")) then
+        [ (if (.summary.report_status | IN("draft","final")) | not then "report_status must be draft or final" else empty end),
+          (if .summary.report_status == "final" and ((.summary.scope_approved | type == "object" and (.by|text) and (.at|text)) | not)
+           then "a final report needs scope_approved {by, at}: scope is approved before anything is called a report" else empty end) ]
+      else [] end )
+  + ( if .summary.report_status == "final" or (.summary.revisions != null) then
+        ( .summary.revisions ) as $rv | (.summary.savings_build_up // {}) as $b
+        | [ (if ($rv | type) != "array" or ($rv | length) == 0 then "a final report needs revisions[]: the frozen totals and a dated reason for every later change" else empty end),
+            ( $rv[]? | select(((.at|text) and (.reason|text) and (.low|num) and (.realistic|num) and (.stretch|num)) | not) | "revisions entries need at, reason, low, realistic and stretch" ),
+            (if ($rv | type) == "array" and ($rv | length) > 0 and ($b | has("low"))
+                and ((near($rv[-1].low; $b.low) and near($rv[-1].realistic; $b.realistic) and near($rv[-1].stretch; $b.stretch)) | not)
+             then "savings_build_up changed since the last revision; add a revisions entry with the date and the reason" else empty end) ]
+      else [] end )
+  + ( if (.summary | has("scope_coverage")) then
+        [ (if (.summary.scope_coverage | type != "array" or length == 0) then "scope_coverage must list every area" else empty end),
+          ( .summary.scope_coverage[]? | . as $a
+            | (if (($a.area|text) and ($a.grade | IN("deep","partial","none")) and ($a.clean_results|type=="array") and ($a.not_done|type=="array")
+                   and ($a.share_of_bill_pct == null or ($a.share_of_bill_pct|num))) | not then "scope_coverage \($a.area // "?"): needs area, grade deep|partial|none, share_of_bill_pct, clean_results[] and not_done[]" else empty end),
+              (if $a.grade != "none" and (($a.evidence // "") | text | not) then "scope_coverage \($a.area): a graded area names its evidence file" else empty end),
+              (if $a.grade == "deep" and ($a.not_done | length) > 0 then "scope_coverage \($a.area): deep means every promised sub-item has evidence; move it to partial" else empty end),
+              (if $a.grade != "deep" and ($a.not_done | length) == 0 then "scope_coverage \($a.area): partial or none must say what was not done" else empty end) ) ]
+      else [] end )
+  + ( if (.summary | has("reliability_risks")) then
+        [ (if (.summary.reliability_risks | type) != "array" then "reliability_risks must be an array" else empty end),
+          ( .summary.reliability_risks[]? | select(((.title|text) and (.affected|type=="array" and length>0) and (.evidence|text)) | not) | "reliability_risks entries need title, affected[] and evidence" ),
+          ( .summary.reliability_risks[]? | select(has("estimated_monthly_savings_usd") or has("savings_range")) | "reliability risks are not savings: \(.title)" ) ]
+      else [] end )
+  | .[]' "$F" 2>/dev/null) || FM="field-method check could not evaluate (malformed field-method fields)"
+[ -z "$FM" ] || echo "$FM" | while IFS= read -r line; do echo "COST-FAIL: $line"; done
+[ -z "$FM" ] || FAIL=1
+
 # 2. THE ONE HARD RULE — money integrity.
 # 2a. monthly_savings_identified_usd must equal the sum of exactly the non-null
 #     estimated_monthly_savings_usd values (never a presence fact, never invented).

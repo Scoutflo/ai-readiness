@@ -171,6 +171,42 @@ story when many opportunities have no number.
 | `assessable` | boolean | no | `false` when the resource **bills but could not be assessed** this run (unreachable cluster, denied scope). Its spend still appears in the context tables, so saying so is what stops billed-but-unchecked spend reading as healthy |
 | `deduplicated` | boolean | no | True when correlation.json shows this overlaps a prior audit's cost finding |
 
+## Field method (`toolkit_version` 0.1.257 and later)
+
+A field audit showed the native-only total could not stop four failures: totals
+that drifted from the rows between versions, a realistic case that counted
+savings still waiting on a decision, rows that counted the same money twice, and
+a first pass presented as a report before its scope was approved. Files from
+0.1.257 on carry the fields below; older files may omit them, and any that are
+present are validated.
+
+**On every finding** (null where stated):
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `savings_range` | object\|null | `{low, realistic, stretch, currency:"USD", rule}` with low ≤ realistic ≤ stretch. `rule` is `midpoint` (realistic is the midpoint; an "up to X" is low 0, stretch X), `single-figure` (all three equal, e.g. a measured or provider-quoted figure) or `open-decision` (realistic **0**). Required on any finding with a native or indicative figure. A cost **increase** is a negative range |
+| `figure_label` | string\|null | `provider-quoted` (only with a native `estimated_monthly_savings_usd`), `measured` (from live data on this estate) or `estimated` (a price-list or rule-of-thumb figure). Never unlabelled |
+| `timing` | string\|null | `this-quarter`, `behind-commitment` (cash only after a commitment is rebalanced or ends) or `behind-retirement` (after a legacy system is retired) |
+| `decision` | object\|null | `{question, owner, due, status: open\|decided}`. An open decision forces rule `open-decision` |
+| `gate` | string\|null | The recorded customer rule the action waits on (log retention window, partner IP allowlist, data owner, per-client stage rule), or null when none is recorded |
+| `double_count_of` | string\|null | The id of a counted row this one overlaps. Such a row stays visible but is left out of every total, and carries no `estimated_monthly_savings_usd` |
+
+**In `summary`:**
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `report_status` | string | `draft` or `final`. `final` needs `scope_approved` |
+| `scope_approved` | object\|null | `{by, at}`: who approved the scope table and when |
+| `scope_coverage` | array | One row per area: `{area, share_of_bill_pct, grade: deep\|partial\|none, evidence, clean_results[], not_done[]}`. `deep` has nothing in `not_done`; `partial` and `none` say what is missing. Clean results are listed so silence never means "not checked" |
+| `savings_build_up` | object | `{currency:"USD", low, realistic, stretch, rows, duplicates_excluded, by_timing:{this_quarter, behind_commitment, behind_retirement}, target_monthly_bill}`. Every total equals the sum of the counted rows; each timing bucket equals its rows. `target_monthly_bill` is null or `{amount, basis}` |
+| `decisions_pending` | array | Exactly the findings with an open decision: `{finding_id, question, owner, due, holds_monthly_usd}`, where `holds_monthly_usd` is that row's stretch |
+| `reliability_risks` | array | Risks found on the way (a full filesystem, a cache at 100% memory, an undersized NAT): `{title, affected[], evidence}`. Never priced; they are not savings |
+| `revisions` | array | The freeze record: `{at, reason, low, realistic, stretch}` per change of the headline totals. Required when `report_status` is `final`; the last entry must equal `savings_build_up`, so a total that moves after freeze without a dated reason fails |
+
+`monthly_savings_identified_usd` is unchanged: it still sums only provider-native
+figures. The build-up is the business view beside it, and the report states the
+realistic rule in words.
+
 ## The one hard rule (enforced by `check-cost.sh`)
 
 `estimated_monthly_savings_usd` is non-null **only** when the number came
