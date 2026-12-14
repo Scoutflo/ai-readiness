@@ -262,7 +262,7 @@ aws_keep "${RAW_DIR}/cloudtrail.json" '[.trailList[] | {name: .Name, multi_regio
   cloudtrail describe-trails
 aws_keep "${RAW_DIR}/config-recorders.json" '[.ConfigurationRecordersStatus[] | {name: .name, recording: .recording}]' \
   configservice describe-configuration-recorder-status
-aws_keep "${RAW_DIR}/flow-logs.json" '[.FlowLogs[] | {resource_id: .ResourceId, status: .FlowLogStatus}]' \
+aws_keep "${RAW_DIR}/flow-logs.json" '[.FlowLogs[] | {resource_id: .ResourceId, status: .FlowLogStatus, traffic_type: .TrafficType}]' \
   ec2 describe-flow-logs
 ```
 
@@ -814,17 +814,30 @@ Expected: each detector's `anomalyDetectorStatus` is one of `INITIALIZING | TRAI
 ## 10A. Reliability risks the cost work surfaces (AWS-066 to AWS-074)
 
 These checks came from a full cost audit, where they were found on the way and
-were not money. They are scored here like any other check. Each block uses the
-resolved profile and region wrapper from section 4, and a failed read is
+were not money. They are scored here like any other check. Each block sets the
+configured profile and region (`aws.profile`, `aws.region`) and passes them on
+every call; budgets and anomaly monitors answer in us-east-1, and a failed read is
 `blocked`, never a pass.
 
 ### 10A.1 Per-filesystem fullness (AWS-066)
 
 ```bash
 set -eu
-aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+AWS_PROFILE_CFG=""           # aws.profile
+AWS_REGION_CFG="us-east-1"   # aws.region
+aws_cli() {
+  if [ -n "$AWS_PROFILE_CFG" ]; then
+    aws --profile "$AWS_PROFILE_CFG" ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  else
+    aws ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  fi
+}
 if M=$(aws_cli cloudwatch list-metrics --namespace CWAgent --metric-name disk_used_percent --output json 2>/dev/null); then
-  printf '%s' "$M" | jq -r '.Metrics[]? | [.Dimensions[]? | "\(.Name)=\(.Value)"] | join(" ")' | head -200
+  if [ "$(printf '%s' "$M" | jq '[.Metrics[]?] | length')" -eq 0 ]; then
+    echo "AWS-066 blocked: no filesystem metric (no CloudWatch agent disk_used_percent)"
+  else
+    printf '%s' "$M" | jq -r '.Metrics[]? | [.Dimensions[]? | "\(.Name)=\(.Value)"] | join(" ")' | head -200
+  fi
 else
   echo "AWS-066 blocked: CWAgent disk metrics could not be listed"
 fi
@@ -842,9 +855,18 @@ Prometheus `node_filesystem_*`) is `blocked: no filesystem metric`, not a pass.
 
 ```bash
 set -eu
-aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+AWS_PROFILE_CFG=""           # aws.profile
+AWS_REGION_CFG="us-east-1"   # aws.region
+aws_cli() {
+  if [ -n "$AWS_PROFILE_CFG" ]; then
+    aws --profile "$AWS_PROFILE_CFG" ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  else
+    aws ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  fi
+}
 if R=$(aws_cli ec2 describe-route-tables --output json 2>/dev/null); then
-  printf '%s' "$R" | jq -r '[.RouteTables[]?.Routes[]? | select(.InstanceId and .DestinationCidrBlock == "0.0.0.0/0") | .InstanceId] | unique[]'
+  printf '%s' "$R" | jq -r '[.RouteTables[]?.Routes[]? | select(.InstanceId and .DestinationCidrBlock == "0.0.0.0/0") | .InstanceId] | unique
+    | if length == 0 then "AWS-067 not-in-scope: no NAT instance on a default route" else .[] end'
 else
   echo "AWS-067 blocked: route tables not readable"
 fi
@@ -861,21 +883,39 @@ instead of gateways is a sound cost choice; the check is only about size.
 
 ```bash
 set -eu
-aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+AWS_PROFILE_CFG=""           # aws.profile
+AWS_REGION_CFG="us-east-1"   # aws.region
+aws_cli() {
+  if [ -n "$AWS_PROFILE_CFG" ]; then
+    aws --profile "$AWS_PROFILE_CFG" ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  else
+    aws ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  fi
+}
 if P=$(aws_cli backup list-protected-resources --output json 2>/dev/null); then
   printf '%s' "$P" | jq -r '"backup protected: \([.Results[]? | select(.ResourceType == "EC2" or .ResourceType == "EBS")] | length) EC2/EBS resources"'
+  printf '%s' "$P" | jq -r '.Results[]? | select(.ResourceType == "EC2" or .ResourceType == "EBS") | "  protected \(.ResourceArn)"'
 else
   echo "AWS-068 backup read blocked"
 fi
 if D=$(aws_cli dlm get-lifecycle-policies --output json 2>/dev/null); then
   printf '%s' "$D" | jq -r '"dlm policies: \([.Policies[]? | select(.State == "ENABLED")] | length) enabled"'
+  printf '%s' "$D" | jq -r '.Policies[]? | select(.State == "ENABLED") | .PolicyId' | while IFS= read -r p; do
+    if Q=$(aws_cli dlm get-lifecycle-policy --policy-id "$p" --output json 2>/dev/null); then
+      printf '%s' "$Q" | jq -r --arg p "$p" '"  dlm \($p) targets " + ([.Policy.PolicyDetails.TargetTags[]? | "\(.Key)=\(.Value)"] | join(" "))'
+    else
+      echo "AWS-068 blocked: DLM policy $p not readable"
+    fi
+  done
 else
   echo "AWS-068 dlm read blocked"
 fi
 ```
 
 Expected: servers that hold state (databases, queues, file stores on EC2) are
-protected by an AWS Backup plan or a DLM policy that targets their volumes.
+protected by an AWS Backup plan (their ARN in the protected list) or a DLM
+policy whose target tags match their volumes' tags. Match each stateful server
+by ARN or tag; a count alone proves nothing.
 Neither, for a stateful server, is the finding. Stateless servers that an
 image or ASG rebuilds are `not-in-scope`. Both reads blocked is `blocked`.
 
@@ -883,8 +923,17 @@ image or ASG rebuilds are `not-in-scope`. Both reads blocked is `blocked`.
 
 ```bash
 set -eu
-aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+AWS_PROFILE_CFG=""           # aws.profile
+AWS_REGION_CFG="us-east-1"   # aws.region
+aws_cli() {
+  if [ -n "$AWS_PROFILE_CFG" ]; then
+    aws --profile "$AWS_PROFILE_CFG" ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  else
+    aws ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  fi
+}
 if L=$(aws_cli guardduty list-detectors --output json 2>/dev/null); then
+  [ "$(printf '%s' "$L" | jq '[.DetectorIds[]?] | length')" -gt 0 ] || echo "AWS-069 not-in-scope: GuardDuty has no detector in this region"
   for d in $(printf '%s' "$L" | jq -r '.DetectorIds[]?'); do
     if G=$(aws_cli guardduty get-detector --detector-id "$d" --output json 2>/dev/null); then
       printf '%s' "$G" | jq -r '"guardduty \(.Status): " + ([.Features[]? | select(.Name | test("RUNTIME|EKS")) | "\(.Name)=\(.Status)"] | join(" "))'
@@ -907,55 +956,100 @@ owner.
 
 ```bash
 set -eu
-aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+AWS_PROFILE_CFG=""           # aws.profile
+AWS_REGION_CFG="us-east-1"   # aws.region
+aws_cli() {
+  if [ -n "$AWS_PROFILE_CFG" ]; then
+    aws --profile "$AWS_PROFILE_CFG" ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  else
+    aws ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  fi
+}
 if S=$(aws_cli securityhub get-enabled-standards --output json 2>/dev/null); then
   printf '%s' "$S" | jq -r '"enabled standards: \([.StandardsSubscriptions[]? | select(.StandardsStatus == "READY")] | length)"'
 else
-  echo "AWS-070 blocked or Security Hub not enabled"
+  echo "AWS-070 blocked: securityhub read failed"
 fi
 ```
 
 Expected: two or more ready standards (for example AWS Foundational Security
-Best Practices and CIS). One is a partial. Security Hub not enabled is
-`not-in-scope` here (AWS-053 covers Config); a denied read is `blocked`.
+Best Practices and CIS). One is a partial. A failed read is `blocked`, whatever
+the error says: the CLI answers the same way when Security Hub is off and when
+the read is denied. Mark it `not-in-scope` only when the team confirms Security
+Hub is not used.
 
 ### 10A.6 Budgets and anomaly monitors (AWS-071)
 
 ```bash
 set -eu
-aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
-ACCT=$(aws_cli sts get-caller-identity --query Account --output text)
-if B=$(aws_cli budgets describe-budgets --account-id "$ACCT" --region us-east-1 --output json 2>/dev/null); then
+AWS_PROFILE_CFG=""           # aws.profile
+AWS_REGION_CFG="us-east-1"   # aws.region
+aws_cli() {
+  if [ -n "$AWS_PROFILE_CFG" ]; then
+    aws --profile "$AWS_PROFILE_CFG" ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  else
+    aws ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  fi
+}
+# Budgets and Cost Explorer answer only in us-east-1: same profile, that region.
+aws_global() {
+  if [ -n "$AWS_PROFILE_CFG" ]; then aws --profile "$AWS_PROFILE_CFG" --region us-east-1 "$@"
+  else aws --region us-east-1 "$@"; fi
+}
+ACCT=$(aws_cli sts get-caller-identity --query Account --output text 2>/dev/null) || { echo "AWS-071 blocked: identity read failed"; exit 0; }
+if B=$(aws_global budgets describe-budgets --account-id "$ACCT" --output json 2>/dev/null); then
   printf '%s' "$B" | jq -r '"budgets: \([.Budgets[]?] | length)"'
+  printf '%s' "$B" | jq -r '.Budgets[]?.BudgetName' | while IFS= read -r name; do
+    if N=$(aws_global budgets describe-notifications-for-budget --account-id "$ACCT" --budget-name "$name" --output json 2>/dev/null); then
+      printf '%s' "$N" | jq -r --arg n "$name" '"budget \($n): \([.Notifications[]?] | length) alert(s)"'
+    else
+      echo "AWS-071 blocked: alerts of budget $name not readable"
+    fi
+  done
 else
   echo "AWS-071 budgets read blocked"
 fi
-if A=$(aws_cli ce get-anomaly-monitors --region us-east-1 --output json 2>/dev/null); then
+if A=$(aws_global ce get-anomaly-monitors --output json 2>/dev/null); then
   printf '%s' "$A" | jq -r '"anomaly monitors: \([.AnomalyMonitors[]?] | length)"'
 else
   echo "AWS-071 anomaly monitor read blocked"
 fi
 ```
 
-Expected: at least one budget with a notification and one cost anomaly
-monitor. With neither, a runaway cost is found on the invoice. Both are
-global and answer in us-east-1; the wrapper's `--region` is overridden on
-purpose. A denied read is `blocked`, never "none".
+Expected: at least one budget with an alert (a notification) and one cost
+anomaly monitor. With neither, a runaway cost is found on the invoice. Both
+answer only in us-east-1. A denied read is `blocked`, never "none". In a member
+account of an AWS Organization, budgets and monitors usually live in the
+management account: zero here is `blocked: read the management account`, and
+becomes a fail only after that account is checked or the owner confirms there
+are none.
 
 ### 10A.7 Cache memory pressure (AWS-072)
 
 ```bash
 set -eu
-aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+AWS_PROFILE_CFG=""           # aws.profile
+AWS_REGION_CFG="us-east-1"   # aws.region
+aws_cli() {
+  if [ -n "$AWS_PROFILE_CFG" ]; then
+    aws --profile "$AWS_PROFILE_CFG" ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  else
+    aws ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  fi
+}
 if C=$(aws_cli elasticache describe-cache-clusters --output json 2>/dev/null); then
-  printf '%s' "$C" | jq -r '.CacheClusters[]? | "\(.CacheClusterId)\t\(.Engine)\t\(.CacheNodeType)"'
+  printf '%s' "$C" | jq -r '[.CacheClusters[]?] | if length == 0 then "AWS-072 not-in-scope: no cache clusters" else .[] | "\(.CacheClusterId)\t\(.Engine)\t\(.CacheNodeType)" end'
 else
   echo "AWS-072 blocked: caches not readable"
 fi
 ```
 
-Expected: for each cache, read `DatabaseMemoryUsagePercentage` (max) and
-`Evictions` (sum) over 14 days by `CacheClusterId`. Memory at or above 95% with
+Expected: for each Redis or Valkey cache, read `DatabaseMemoryUsagePercentage`
+(max) and `Evictions` (sum) over 14 days by `CacheClusterId`. Memcached has no
+such metric: use `BytesUsedForCacheItems` against the node's memory with
+`Evictions`, or mark it `not-in-scope (inapplicable)`. Serverless caches are not
+listed by `describe-cache-clusters`; read them with
+`elasticache describe-serverless-caches` or say they were not checked. Memory at or above 95% with
 evictions is the finding (data the application expects is being dropped);
 memory near 100% with zero evictions and an intended `allkeys-*` policy is a
 partial. Name the cache and its maximum.
@@ -964,11 +1058,23 @@ partial. Name the cache and its maximum.
 
 ```bash
 set -eu
-aws_cli() { aws "$@"; }   # your resolved profile/region wrapper from section 4
+AWS_PROFILE_CFG=""           # aws.profile
+AWS_REGION_CFG="us-east-1"   # aws.region
+aws_cli() {
+  if [ -n "$AWS_PROFILE_CFG" ]; then
+    aws --profile "$AWS_PROFILE_CFG" ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  else
+    aws ${AWS_REGION_CFG:+--region "$AWS_REGION_CFG"} "$@"
+  fi
+}
 if Z=$(aws_cli ec2 describe-availability-zones --output json 2>/dev/null); then
   printf '%s' "$Z" | jq -r '"zones in region: \([.AvailabilityZones[]? | select(.ZoneType == "availability-zone" and .State == "available")] | length)"'
+else
+  echo "AWS-073 blocked: zones not readable"
 fi
-for c in $(aws_cli eks list-clusters --output json 2>/dev/null | jq -r '.clusters[]?'); do
+L=$(aws_cli eks list-clusters --output json 2>/dev/null) || { echo "AWS-073 blocked: clusters not readable"; exit 0; }
+[ "$(printf '%s' "$L" | jq '[.clusters[]?] | length')" -gt 0 ] || { echo "AWS-073 not-in-scope: no EKS clusters"; exit 0; }
+for c in $(printf '%s' "$L" | jq -r '.clusters[]?'); do
   if I=$(aws_cli ec2 describe-instances --filters Name=instance-state-name,Values=running "Name=tag-key,Values=kubernetes.io/cluster/$c" --output json 2>/dev/null); then
     printf '%s' "$I" | jq -r --arg c "$c" '"\($c): nodes by zone " + ([.Reservations[]?.Instances[]?.Placement.AvailabilityZone] | group_by(.) | map("\(.[0])=\(length)") | join(" "))'
   else
@@ -977,7 +1083,10 @@ for c in $(aws_cli eks list-clusters --output json 2>/dev/null | jq -r '.cluster
 done
 ```
 
-Expected: nodes in at least three zones where the region has three or more. Two
+Expected: nodes in at least three zones where the region has three or more.
+Managed node groups and Karpenter both tag their nodes
+`kubernetes.io/cluster/<name>`; a Fargate-only cluster has no nodes here and is
+`not-in-scope`. Two
 zones means losing one zone halves capacity and can leave quorum systems
 (Kafka, etcd-like stores) unable to elect. A cluster with no readable nodes is
 `blocked`.
@@ -985,7 +1094,7 @@ zones means losing one zone halves capacity and can leave quorum systems
 ### 10A.9 Flow logs that can attribute traffic (AWS-074)
 
 Read `flow-logs.json` from section 4 (AWS-054). A VPC whose only flow log has
-`TrafficType=REJECT` cannot show who sent traffic, so a data-transfer or
+`traffic_type: REJECT` cannot show who sent traffic, so a data-transfer or
 security question cannot be answered from it. That is a `low` finding where the
 team needs attribution (cost or security investigations); otherwise
 `not-in-scope`. Recording accepted traffic costs money: state it, and leave the
