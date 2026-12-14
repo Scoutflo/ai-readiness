@@ -10,7 +10,7 @@ mkdir -p "$W/ok" "$W/bad" "$W/blk"
 cat > "$W/ok/aws" <<'S'
 #!/bin/sh
 echo "aws $*" >> "$LOG"
-case "$*" in *get-caller-identity*) echo 000000000000 ;; *) echo '{}' ;; esac
+case "$*" in *get-caller-identity*) echo SENTINEL-ACCOUNT ;; *) echo '{}' ;; esac
 S
 printf '#!/bin/sh\necho "aws $*" >> "$LOG"\nexit 254\n' > "$W/bad/aws"
 chmod +x "$W/ok/aws" "$W/bad/aws"
