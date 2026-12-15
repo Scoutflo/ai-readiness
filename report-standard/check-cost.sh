@@ -111,6 +111,43 @@ if [ "$version_ok" = true ]; then
     [ -z "$miss" ] || fail "findings missing field-method keys (savings_range, figure_label, timing, decision, gate, double_count_of; null allowed): $(echo "$miss" | tr '\n' ' ')"
   fi
 fi
+# 1c. RESOURCE IDS (0.1.262+). The savings ledger keys a promise on the finding id
+#     plus the provider's own resource IDs, so it can follow one action across runs.
+#     `affected` stays free text for people. Validated whenever present; required
+#     and non-empty on every counted row (savings_range set, no double_count_of)
+#     from 0.1.262 on.
+badrid="$(jq -r '.findings[] | select(has("resource_ids") and ((.resource_ids | type == "array" and all(.[]; type == "string" and length > 0 and (test("\\s") | not))) | not)) | .id // "?"' "$F" 2>/dev/null)" \
+  || badrid="(resource_ids could not be evaluated)"
+[ -z "$badrid" ] || fail "resource_ids must be an array of non-empty strings with no whitespace (provider IDs or ARNs only; size and type text belong in affected): $(echo "$badrid" | tr '\n' ' ')"
+if [ "$version_ok" = true ]; then
+  ledger=$(jq -r '.toolkit_version | split("-")[0] | split("+")[0] | split(".") | map(tonumber) | . >= [0,1,262]' "$F")
+  if [ "$ledger" = true ]; then
+    norid="$(jq -r '.findings[] | select((.savings_range // null) != null and (.double_count_of // null) == null) | select((.resource_ids | type == "array" and length > 0) | not) | .id // "?"' "$F")"
+    [ -z "$norid" ] || fail "counted rows missing resource_ids (0.1.262+; the savings ledger keys each promise on them): $(echo "$norid" | tr '\n' ' ')"
+    sep="$(jq -r '.findings[] | select(any(.resource_ids[]?; test("[,|]"))) | .id // "?"' "$F")"
+    [ -z "$sep" ] || fail "resource_ids containing ',' or '|' (0.1.262+; the ledger key joins IDs with ',' and the finding with '|'; record such an ID's unique suffix): $(echo "$sep" | tr '\n' ' ')"
+  fi
+fi
+# 1d. SAVINGS NEVER EXCEED THE BILL (0.1.262+). When the billed spend for the
+#     audited scope is known in USD, no savings figure can be larger than it: a
+#     build-up above the bill means double counting or a scope mismatch.
+#     Only judged when the run covered exactly one provider (the spend is that
+#     provider's bill; a multi-provider run's spend covers part of the savings) and
+#     the billed amount is above zero (credits can bring a net bill to 0).
+if [ "${ledger:-false}" = true ]; then
+  over="$(jq -r '
+    .summary as $s
+    | if ($s.observed_monthly_spend // null) != null and $s.observed_monthly_spend.currency == "USD"
+         and ($s.observed_monthly_spend.amount // 0) > 0 and (.providers_covered | length) == 1 then
+        $s.observed_monthly_spend.amount as $a
+        | ( [ (if ($s.monthly_savings_identified_usd // 0) > $a + 0.01 then "monthly_savings_identified_usd=\($s.monthly_savings_identified_usd)" else empty end) ]
+          + [ ($s.savings_build_up // {}) as $b | ("low","realistic","stretch") as $k
+              | select(($b[$k] // 0) > $a + 0.01) | "savings_build_up.\($k)=\($b[$k])" ] )
+        | map(. + " > billed spend \($a)") | .[]
+      else empty end' "$F" 2>/dev/null)" || over="(savings-vs-spend could not be evaluated)"
+  [ -z "$over" ] || fail "savings larger than the billed monthly spend of the audited scope (double counting or a scope mismatch): $(echo "$over" | tr '\n' ' ')"
+fi
+
 FM=$(jq -r '
   def text: type == "string" and test("\\S");
   def num: type == "number" and isfinite;

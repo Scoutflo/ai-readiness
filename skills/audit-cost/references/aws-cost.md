@@ -2,7 +2,7 @@
 
 Runnable, strictly read-only checks for the AWS phase of [audit-cost](../SKILL.md). This is the **first-class, deep** cost audit — it queries AWS's own cost surfaces live and reports **per-resource** results (which resource, its ARN/ID, region, size, age, utilization), not a re-aggregation of another audit. It supersedes the thin `cost-analysis` re-aggregator and **deepens the `audit-aws` pack's `AWSOPT-*` set** ([aws-cost-checks.md](../../audit-aws/references/aws-cost-checks.md)); the two stay consistent — same one-hard-rule, same native-$ sources, same forbidden verbs — but `COST-AWS-*` IDs are a distinct, permanently-registered prefix so a reader can tell a deep-cost finding from the audit-aws parallel-section finding at a glance.
 
-Findings from this catalog live in the `scoutflo-cost/v1` result (a savings summary + ranked findings, **no 0-100 score**). Every finding carries `area: cost-optimization`, `points_recoverable: 0`, names a concrete resource in `affected`, and quotes real command output in `evidence`. IDs are permanent and never reused or renumbered.
+Findings from this catalog live in the `scoutflo-cost/v1` result (a savings summary + ranked findings, **no 0-100 score**). Every finding carries `area: cost-optimization`, names a concrete resource in `affected`, and quotes real command output in `evidence`. IDs are permanent and never reused or renumbered.
 
 ## 1. The one hard rule
 
@@ -611,14 +611,22 @@ aws_cli() {
 AWS_ID=$(aws_cli sts get-caller-identity --output json) || { echo "AWS identity read failed; stop"; exit 1; }
 printf '%s' "$AWS_ID" | jq -e --arg expected "$AWS_ACCOUNT_CFG" '.Account and .Arn and ($expected == "" or .Account == $expected)' >/dev/null || { echo "AWS identity differs from aws.account_id or is incomplete; stop"; exit 1; }
 printf '%s' "$AWS_ID" | jq -r --arg label "$AWS_LABEL" --arg region "$AWS_REGION_CFG" '"aws target=\($label) region=\($region) account=\(.Account) principal=\(.Arn)"'
-aws_cli elbv2 describe-load-balancers --output json | jq -r '.LoadBalancers[] | "\(.LoadBalancerName)\t\(.LoadBalancerArn)"'
-LB_DIM="app/your-lb/1234567890abcdef"   # the LoadBalancer dimension value from the ARN suffix
 IDLE_DAYS="14"
 START="$(date -u -v-${IDLE_DAYS}d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "${IDLE_DAYS} days ago" +%Y-%m-%dT%H:%M:%SZ)"
 END="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-aws_cli cloudwatch get-metric-statistics --namespace AWS/ApplicationELB --metric-name RequestCount \
-  --dimensions "Name=LoadBalancer,Value=${LB_DIM}" --start-time "$START" --end-time "$END" \
-  --period 86400 --statistics Sum --output json | jq '[.Datapoints[].Sum] | add // 0'
+# The LoadBalancer dimension is the ARN suffix after ":loadbalancer/" (app/<name>/<id>), read from the
+# account — never typed in. Capture first: a failed list is unknown, not "no load balancers".
+if LBS=$(aws_cli elbv2 describe-load-balancers --output json); then
+  printf '%s' "$LBS" | jq -r '.LoadBalancers[]? | select(.Type == "application") | .LoadBalancerArn | sub("^.*:loadbalancer/"; "")' |
+  while IFS= read -r LB_DIM; do
+    [ -n "$LB_DIM" ] || continue
+    if M=$(aws_cli cloudwatch get-metric-statistics --namespace AWS/ApplicationELB --metric-name RequestCount \
+         --dimensions "Name=LoadBalancer,Value=${LB_DIM}" --start-time "$START" --end-time "$END" \
+         --period 86400 --statistics Sum --output json </dev/null); then
+      echo "COST-AWS-018 ${LB_DIM}: RequestCount over ${IDLE_DAYS}d = $(printf '%s' "$M" | jq '[.Datapoints[]?.Sum] | add // 0')"
+    else echo "COST-AWS-018 ${LB_DIM}: unknown (RequestCount read failed)"; fi
+  done
+else echo "COST-AWS-018 unknown: elbv2 describe-load-balancers failed"; fi
 ```
 
 **Expected:** any non-empty array (016/017/019) is a per-resource presence finding, listed by ID with size/type/age, **no dollar**. For 018, a `RequestCount` sum of `0` over `IDLE_DAYS` on a load balancer not explicitly a standby/DR target is the finding — again no dollar unless Trusted Advisor (COST-AWS-014) separately reports one for the same LB, in which case cross-reference it. A failure means these resources exist and bill while doing nothing; the reader decides, with the concrete list in hand.
@@ -831,7 +839,7 @@ failed, empty or partial read is `unknown`, never zero.
 
 ## 15. Rendering the AWS cost section
 
-Every finding uses `area: cost-optimization`, `points_recoverable: 0`, and remediation pointer `setup-aws#plan-cost-optimizations` (plan-only; v1 never automates a resize or deletion from a savings recommendation). Findings rank by `estimated_monthly_savings_usd` descending, then presence facts grouped after.
+Every finding uses `area: cost-optimization` and remediation pointer `setup-aws#plan-cost-optimizations` (plan-only; v1 never automates a resize or deletion from a savings recommendation). Findings rank by `estimated_monthly_savings_usd` descending, then presence facts grouped after.
 
 **Open with the savings-summary line** (per [report-template.md](../../../report-standard/report-template.md)'s cost/savings rule), built **only** from `estimated_monthly_savings_usd` values copied verbatim from a recommendation API (COST-AWS-001…009, 013, 014):
 

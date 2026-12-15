@@ -44,6 +44,7 @@ Schema identifier: `scoutflo-cost/v1`.
       "signal": "rightsizing",
       "status": "validated-live",
       "affected": ["rds/db-primary (ap-south-2, db.r5.xlarge)"],
+      "resource_ids": ["db-primary"],
       "estimated_monthly_savings_usd": 340,
       "savings_source": "aws-compute-optimizer",
       "utilization": "max CPU 8% / max mem 22% over 14d",
@@ -65,6 +66,7 @@ Schema identifier: `scoutflo-cost/v1`.
       "signal": "unattached-storage",
       "status": "validated-live",
       "affected": ["vol-0a1 (100GB gp3)", "vol-0b2 (50GB gp2)", "vol-0c3 (50GB gp2)", "vol-0d4 (30GB gp2)"],
+      "resource_ids": ["vol-0a1", "vol-0b2", "vol-0c3", "vol-0d4"],
       "estimated_monthly_savings_usd": null,
       "savings_source": null,
       "evidence": [
@@ -160,6 +162,7 @@ story when many opportunities have no number.
 | `signal` | string | yes | Kebab-case class: `rightsizing`, `commitment-coverage`, `idle-resource`, `unattached-storage`, `snapshot-sprawl`, `over-provisioned-requests`, `metric-cardinality`, `log-volume`, etc. |
 | `status` | string | yes | `validated-live`, `configured`, or `blocked` (same vocabulary as the scored schema) |
 | `affected` | array | yes | The concrete resource(s): id, name, region/zone, size — never a vague scope |
+| `resource_ids` | array | from 0.1.262, on every counted row | The provider's own IDs or ARNs for the resources in `affected`: non-empty strings, no whitespace, no size or type text. Required and non-empty from `toolkit_version` 0.1.262 on every counted row (a `savings_range` and no `double_count_of`); allowed on any other finding. Older files may omit it; when present it is validated |
 | `estimated_monthly_savings_usd` | number\|null | yes | Present **only** when copied verbatim from a provider-native recommendation API; `null` for every presence fact. Never recomputed |
 | `savings_source` | string\|null | yes | The provider API the figure came from (e.g. `aws-compute-optimizer`, `gcp-recommender`), or `null` when no figure |
 | `evidence` | array | yes | ≥1 `{check, command, observed}`; the command is the real read-only call, `observed` is the trimmed real output |
@@ -170,6 +173,13 @@ story when many opportunities have no number.
 | `indicative_source` | string\|null | no | **Required whenever `indicative_monthly_usd` is non-null**: the SKU and published price basis used, plus the single priced step it describes (e.g. `one tier down`, `one storage-class transition`, `premium-minus-standard rate delta`). Without it the figure is an unsourced guess and the validator rejects it |
 | `assessable` | boolean | no | `false` when the resource **bills but could not be assessed** this run (unreachable cluster, denied scope). Its spend still appears in the context tables, so saying so is what stops billed-but-unchecked spend reading as healthy |
 | `deduplicated` | boolean | no | True when correlation.json shows this overlaps a prior audit's cost finding |
+
+`resource_ids` is the stable key for the savings ledger: the ledger joins a
+finding id with its sorted resource IDs to follow one promised saving from run
+to run, through applied, verified and realised. `affected` stays free text for
+people (name, region, size); a renamed label or a new size in `affected` does
+not break the key, and the IDs carry no prose. A presence fact with no savings
+range may omit them.
 
 ## Field method (`toolkit_version` 0.1.257 and later)
 

@@ -20,10 +20,13 @@ case " $* " in
   *' list-exports '*)
     [ "${MODE}" = denied ] && exit 254
     [ "${MODE}" = none ] && { echo '{"Exports":[]}'; exit 0; }
+    [ "${MODE}" = gebad ] && { echo '{"Exports":[{"ExportArn":"arn:stub:export/cur","ExportName":"cur-two"}]}'; exit 0; }
     [ "${MODE}" = twocur ] && { echo '{"Exports":[{"ExportArn":"arn:stub:export/curold","ExportName":"cur-old"},{"ExportArn":"arn:stub:export/cur","ExportName":"cur-two"}]}'; exit 0; }
     echo '{"Exports":[{"ExportArn":"arn:stub:export/cur","ExportName":"cur-two"},{"ExportArn":"arn:stub:export/focus","ExportName":"focus-one"}]}' ;;
   *' get-export '*'arn:stub:export/cur'*)
     [ "${MODE}" = gefail ] && exit 254
+    # An object the read accepts, but whose definition the block cannot parse.
+    [ "${MODE}" = gebad ] && { echo '{"Export":{"Name":"cur-two","DataQuery":{"QueryStatement":5}}}'; exit 0; }
     split=TRUE; case "${MODE}" in nosplit|noeks) split=FALSE ;; esac
     name=cur-two; pfx=cur/; case " $* " in *'export/curold '*) name=cur-old; pfx=old/ ;; esac
     jq -cn --arg s "$split" --arg n "$name" --arg p "$pfx" '{Export:{Name:$n,DataQuery:{QueryStatement:"SELECT line_item_resource_id, split_line_item_split_cost FROM COST_AND_USAGE_REPORT",
@@ -78,6 +81,14 @@ printf '%s\n' "$OUT" | grep -q "COST-AWS-059 unknown: 1 export(s) listed (cur-tw
   || fail "unreadable export not reported unknown: $OUT"
 printf '%s\n' "$OUT" | grep -q "COST-AWS-060 unknown: 1 listed export(s) could not be read" || fail "060 not unknown on unreadable export: $OUT"
 printf '%s\n' "$OUT" | grep -qi "recommend a CUR 2.0 export\|recommend the opt-in" && fail "recommended an export although one exists but is unreadable: $OUT"
+
+# A definition get-export returns but the block cannot parse is counted, never "no export, create one".
+: > "$W/log"; OUT=$(run gebad) || fail "block failed: $OUT"
+printf '%s\n' "$OUT" | grep -q "COST-AWS-059 unknown: 1 export(s) returned an unreadable definition (cur-two)" \
+  || fail "unparseable export definition not reported unknown: $OUT"
+printf '%s\n' "$OUT" | grep -q "COST-AWS-060 unknown: 1 listed export(s) could not be read" || fail "060 not unknown on unparseable export: $OUT"
+printf '%s\n' "$OUT" | grep -qi "no CUR 2.0, FOCUS or legacy CUR export\|recommend a CUR 2.0 export\|recommend the opt-in" \
+  && fail "an unparseable export led to 'no export, create one': $OUT"
 
 # A current export is preferred over a stale one listed first.
 : > "$W/log"; OUT=$(run twocur) || fail "block failed: $OUT"

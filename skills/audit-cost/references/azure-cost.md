@@ -1,6 +1,6 @@
 # audit-cost (Azure): Deep Per-Resource Cost Check Catalog
 
-Runnable, strictly read-only cost checks for the Azure provider phase of [audit-cost](../SKILL.md). Findings from this catalog live in the `scoutflo-cost/v1` result (a savings summary + ranked findings, **no 0-100 score**): every finding carries `points_recoverable: 0` and `area: cost-optimization`, names a concrete resource in `affected`, and quotes real command output in `evidence` — never folded into `score.categories` or `score.excluded`, per the [parallel non-scored sections](../../../report-standard/severity-and-scoring.md#parallel-non-scored-sections) rule. IDs are `COST-AZ-NNN`, a permanently registered prefix distinct from the reliability catalog's `AZR-NNN` and from audit-azure's own in-pack parallel-section prefix `AZR-OPT-NNN` ([azure-cost-checks.md](../../audit-azure/references/azure-cost-checks.md)), so a reader can tell which axis — and which pass — a finding belongs to at a glance. This is deep, per-resource cost analysis — every finding names a concrete resource (managed disk, public IP, VM, scale set, snapshot) with its resource group, region, SKU/size, and age — never "the subscription has waste". The central COST-AZ pass and the in-pack AZR-OPT section are two views of the same estate: **never sum their figures for the same resource** — count each resource's savings once.
+Runnable, strictly read-only cost checks for the Azure provider phase of [audit-cost](../SKILL.md). Findings from this catalog live in the `scoutflo-cost/v1` result (a savings summary + ranked findings, **no 0-100 score**): every finding carries `area: cost-optimization`, names a concrete resource in `affected`, and quotes real command output in `evidence` — never folded into `score.categories` or `score.excluded`, per the [parallel non-scored sections](../../../report-standard/severity-and-scoring.md#scoring-model) rule. IDs are `COST-AZ-NNN`, a permanently registered prefix distinct from the reliability catalog's `AZR-NNN` and from audit-azure's own in-pack parallel-section prefix `AZR-OPT-NNN` ([azure-cost-checks.md](../../audit-azure/references/azure-cost-checks.md)), so a reader can tell which axis — and which pass — a finding belongs to at a glance. This is deep, per-resource cost analysis — every finding names a concrete resource (managed disk, public IP, VM, scale set, snapshot) with its resource group, region, SKU/size, and age — never "the subscription has waste". The central COST-AZ pass and the in-pack AZR-OPT section are two views of the same estate: **never sum their figures for the same resource** — count each resource's savings once.
 
 ## 1. The one hard rule
 
@@ -281,16 +281,21 @@ printf '%s' "$AZ_ID" | jq -r --arg label "$AZ_LABEL" '"azure target=\($label) su
 # its extendedProperties: Azure documents cost recommendations as carrying an impact and (for many types)
 # an own savings amount, but the exact key varies by recommendation type and was NOT validated here —
 # so emit the raw object and copy ONLY what Advisor itself returns, verbatim.
-az advisor recommendation list --subscription "$SUB" --category Cost -o json 2>/tmp/adv-err \
-  | jq '[.[] | {
+ADV_ERR=$(mktemp)
+if RECS=$(az advisor recommendation list --subscription "$SUB" --category Cost -o json 2>"$ADV_ERR") \
+   && printf '%s' "$RECS" | jq -e 'type == "array"' >/dev/null 2>&1; then
+  printf '%s' "$RECS" | jq '[.[] | {
       id: .id,
       impacted_resource: (.impactedValue // .resourceMetadata.resourceId // null),
       resource_type: (.impactedField // null),
       impact: .impact,
       problem: (.shortDescription.problem // null),
       solution: (.shortDescription.solution // null),
-      extended_properties: .extendedProperties }]' \
-  || echo "COST-AZ-001..005 excluded: az advisor recommendation list --subscription "$SUB" --category Cost denied/unavailable — $(cat /tmp/adv-err)"
+      extended_properties: .extendedProperties }]'
+else
+  echo "COST-AZ-001..005 unknown: az advisor recommendation list --subscription $SUB --category Cost denied/unavailable — $(head -c 300 "$ADV_ERR")"
+fi
+rm -f "$ADV_ERR"
 ```
 
 **Expected & failure meaning.** Zero or more recommendations, each naming the impacted resource, Advisor's `impact` (`High`/`Medium`/`Low`), and an `extended_properties` object. Where that object contains Advisor's own **monthly-USD** savings amount, copy it verbatim into `estimated_monthly_savings_usd` and set `savings_source: azure-advisor`; where Advisor gives an **annual** or **non-USD** figure, record it verbatim in the finding body with its own unit/currency and leave `estimated_monthly_savings_usd` unset (never divide an annual figure to fabricate a monthly one). Where Advisor gives no figure at all, the recommendation is still a presence fact worth reporting (e.g. "Advisor recommends shutting down VM `x`") — just with no dollar. A permission error or no Advisor data → `excluded` with the reason, never a guessed `0`.
@@ -328,13 +333,16 @@ SUB=$(sh "$TT" "$CFG" azure get "$AZ_IDX" subscription_id)
 AZ_ID=$(az account show --subscription "$SUB" -o json) || { echo "Azure identity read failed; stop"; exit 1; }
 printf '%s' "$AZ_ID" | jq -e --arg sub "$SUB" '.id == $sub and .tenantId != null' >/dev/null || { echo "Azure identity differs from azure.subscription_id; stop"; exit 1; }
 printf '%s' "$AZ_ID" | jq -r --arg label "$AZ_LABEL" '"azure target=\($label) subscription=\(.id) tenant=\(.tenantId)"'
+# One Advisor read, captured first: a failed or denied read is unknown, never an empty list.
+RECS=$(az advisor recommendation list --subscription "$SUB" --category Cost -o json 2>/dev/null) && printf '%s' "$RECS" | jq -e 'type == "array"' >/dev/null 2>&1 \
+  || { echo "COST-AZ-001/002 unknown: az advisor recommendation list failed or returned no list; excluded this run"; exit 0; }
 # Right-size class (COST-AZ-001): solution mentions resizing / SKU change.
-jq --argjson recs "$(az advisor recommendation list --subscription "$SUB" --category Cost -o json 2>/dev/null || echo '[]')" \
+jq --argjson recs "$RECS" \
   -n '$recs | map(select((.shortDescription.solution // "") | test("(?i)resize|right.?size|sku|underutil")))
       | map({resource: (.impactedValue // .resourceMetadata.resourceId), impact, solution: .shortDescription.solution, extended_properties: .extendedProperties})'
 
 # Idle / shutdown class (COST-AZ-002): solution mentions shutdown / delete / idle.
-jq --argjson recs "$(az advisor recommendation list --subscription "$SUB" --category Cost -o json 2>/dev/null || echo '[]')" \
+jq --argjson recs "$RECS" \
   -n '$recs | map(select((.shortDescription.solution // "") | test("(?i)shut ?down|deallocate|delete|idle")))
       | map({resource: (.impactedValue // .resourceMetadata.resourceId), impact, solution: .shortDescription.solution, extended_properties: .extendedProperties})'
 ```
@@ -368,13 +376,16 @@ SUB=$(sh "$TT" "$CFG" azure get "$AZ_IDX" subscription_id)
 AZ_ID=$(az account show --subscription "$SUB" -o json) || { echo "Azure identity read failed; stop"; exit 1; }
 printf '%s' "$AZ_ID" | jq -e --arg sub "$SUB" '.id == $sub and .tenantId != null' >/dev/null || { echo "Azure identity differs from azure.subscription_id; stop"; exit 1; }
 printf '%s' "$AZ_ID" | jq -r --arg label "$AZ_LABEL" '"azure target=\($label) subscription=\(.id) tenant=\(.tenantId)"'
+# One Advisor read, captured first: a failed or denied read is unknown, never an empty list.
+RECS=$(az advisor recommendation list --subscription "$SUB" --category Cost -o json 2>/dev/null) && printf '%s' "$RECS" | jq -e 'type == "array"' >/dev/null 2>&1 \
+  || { echo "COST-AZ-003/004 unknown: az advisor recommendation list failed or returned no list; excluded this run"; exit 0; }
 # Reserved Instance class (COST-AZ-003).
-jq --argjson recs "$(az advisor recommendation list --subscription "$SUB" --category Cost -o json 2>/dev/null || echo '[]')" \
+jq --argjson recs "$RECS" \
   -n '$recs | map(select(((.shortDescription.solution // "") + (.shortDescription.problem // "")) | test("(?i)reserv")))
       | map({resource: (.impactedValue // .resourceMetadata.resourceId), impact, solution: .shortDescription.solution, extended_properties: .extendedProperties})'
 
 # Savings Plan class (COST-AZ-004).
-jq --argjson recs "$(az advisor recommendation list --subscription "$SUB" --category Cost -o json 2>/dev/null || echo '[]')" \
+jq --argjson recs "$RECS" \
   -n '$recs | map(select(((.shortDescription.solution // "") + (.shortDescription.problem // "")) | test("(?i)savings ?plan")))
       | map({resource: (.impactedValue // .resourceMetadata.resourceId), impact, solution: .shortDescription.solution, extended_properties: .extendedProperties})'
 ```
@@ -411,8 +422,11 @@ SUB=$(sh "$TT" "$CFG" azure get "$AZ_IDX" subscription_id)
 AZ_ID=$(az account show --subscription "$SUB" -o json) || { echo "Azure identity read failed; stop"; exit 1; }
 printf '%s' "$AZ_ID" | jq -e --arg sub "$SUB" '.id == $sub and .tenantId != null' >/dev/null || { echo "Azure identity differs from azure.subscription_id; stop"; exit 1; }
 printf '%s' "$AZ_ID" | jq -r --arg label "$AZ_LABEL" '"azure target=\($label) subscription=\(.id) tenant=\(.tenantId)"'
+# One Advisor read, captured first: a failed or denied read is unknown, never an empty list.
+RECS=$(az advisor recommendation list --subscription "$SUB" --category Cost -o json 2>/dev/null) && printf '%s' "$RECS" | jq -e 'type == "array"' >/dev/null 2>&1 \
+  || { echo "COST-AZ-005 unknown: az advisor recommendation list failed or returned no list; excluded this run"; exit 0; }
 # Residual sweep (COST-AZ-005): everything in the Cost set NOT matched by the right-size, idle, RI, or savings-plan classifiers.
-jq --argjson recs "$(az advisor recommendation list --subscription "$SUB" --category Cost -o json 2>/dev/null || echo '[]')" \
+jq --argjson recs "$RECS" \
   -n '$recs
       | map(select((((.shortDescription.solution // "") + (.shortDescription.problem // ""))
             | test("(?i)resize|right.?size|sku|underutil|shut ?down|deallocate|delete|idle|reserv|savings ?plan")) | not))
@@ -578,7 +592,7 @@ rg_query "Resources | where type =~ 'microsoft.network/networkinterfaces' and is
 
 ## 12. Rendering the section
 
-Every finding here uses `area: cost-optimization`, `points_recoverable: 0`, and is **report-only**: the `recommendation` states the concrete action and the exact Azure portal / `az` path to take it (e.g. "act on this Advisor recommendation from Cost Management + Advisor in the portal"), and the audit never resizes, stops, deletes, deallocates, or purchases anything — those are the mutating verbs in section 13. It carries **no** `setup-*` remediation pointer, because acting on a cost recommendation (resizing, deleting, or deallocating live infrastructure, or committing spend) is materially riskier than a reliability fix and stays a human decision. Findings render under this parallel section's own heading, never in the scored Findings table.
+Every finding here uses `area: cost-optimization` and is **report-only**: the `recommendation` states the concrete action and the exact Azure portal / `az` path to take it (e.g. "act on this Advisor recommendation from Cost Management + Advisor in the portal"), and the audit never resizes, stops, deletes, deallocates, or purchases anything — those are the mutating verbs in section 13. It carries **no** `setup-*` remediation pointer, because acting on a cost recommendation (resizing, deleting, or deallocating live infrastructure, or committing spend) is materially riskier than a reliability fix and stays a human decision. Findings render under this parallel section's own heading, never in the scored Findings table.
 
 **Open the section with the savings-summary line**, per [report-template.md](../../../report-standard/report-template.md)'s cost/savings rule, built **only** from Advisor-sourced `estimated_monthly_savings_usd` values already on the findings (USD, monthly-window figures only):
 
@@ -715,7 +729,7 @@ one.
 
 ### 14f. Tracker comparison and the freeze
 
-Unchanged from [cost-schema.md](../../../report-standard/cost-schema.md#tracker-comparison-tracker-comparisonjson-0260-and-later).
+Unchanged from [cost-schema.md](../../../report-standard/cost-schema.md#tracker-comparison-tracker-comparisonjson-01260-and-later).
 On Azure, match a tracker row to a finding by the full ARM resource ID,
 compared in lower case (ARM IDs are case-insensitive and exports, Advisor and
 Resource Graph do not agree on case). A name alone matches nothing.

@@ -28,9 +28,13 @@ svc, op = words[0], words[1]
 def err(code, rc=254):
     print('\nAn error occurred (%s) when calling the %s operation: fixture message mentioning AccessDenied' % (code, op), file=sys.stderr); sys.exit(rc)
 if op == 'get-caller-identity':
-    if mode == 'id-fail': err('ExpiredToken')
+    n_id = sum('get-caller-identity' in l for l in open(os.environ['CALLS']))
+    if mode == 'id-fail' or (mode == 'id-second-fail' and n_id >= 2): err('ExpiredToken')
     print(json.dumps({'Account': 'SENTINEL-ACCOUNT', 'Arn': 'arn:fixture'})); sys.exit(0)
 if op == 'describe-alarms': print('{}'); sys.exit(0)
+# the real CLI rejects --max-results below 5 here before calling AWS: exit 252, no error code
+if op == 'describe-report-definitions' and '--max-results' in a and int(a[a.index('--max-results') + 1]) < 5:
+    print('usage: aws [options] <command> <subcommand>\nInvalid value for parameter maxResults', file=sys.stderr); sys.exit(252)
 if mode == 'denied' and op not in ('get-bucket-location',):
     err('UnauthorizedOperation' if svc == 'ec2' else 'AccessDeniedException')
 if mode == 'mixed':
@@ -43,6 +47,8 @@ if mode == 'mixed':
         print('Read timeout on endpoint URL', file=sys.stderr); sys.exit(255)
     if svc == 'eks':   # prose says denied but the code is not a permission code
         err('ResourceNotFoundException')
+    if op == 'list-recommendations':  # AWS answers a non-enrolled account this way
+        err('AccessDeniedException')
 if op == 'get-enrollment-status': print(json.dumps({'status': 'Inactive' if mode == 'mixed' else 'Active'})); sys.exit(0)
 if op == 'list-enrollment-statuses': print(json.dumps({'items': [{'status': 'Inactive' if mode == 'mixed' else 'Active'}]})); sys.exit(0)
 if op == 'list-buckets': print(json.dumps({'Buckets': [] if mode == 'mixed' else [{'Name': 'fixture-bucket'}]})); sys.exit(0)
@@ -82,6 +88,10 @@ print('{}'); sys.exit(0)
     assert r.returncode == 0, (r.returncode, r.stderr)
     rows = rows_of(r); check_flags(ops)
     assert len(rows) >= 20 and all(v[1] == 'PASS' for v in rows.values()), rows
+    assert 'COST-AWS-052' in rows['cloudwatch-metric-data'][5], rows['cloudwatch-metric-data']
+    assert any('get-metric-data' in o for o in ops), 'GetMetricData not probed'
+    for o in ops:  # default timeouts
+        assert o[o.index('--cli-connect-timeout') + 1] == '5' and o[o.index('--cli-read-timeout') + 1] == '20', o
     sheet = d / 'run/sheets/read-preflight.csv'; assert sheet.is_file()
     table = list(csv.reader(sheet.open()))
     assert table[0] == ['Target', 'Check', 'IAM actions', 'Region', 'Result', 'AWS error code', 'Blocks', 'What to do'], table[0]
@@ -111,6 +121,11 @@ print('{}'); sys.exit(0)
     for k, v in want.items(): assert rows[k][1] == v, (k, rows[k])
     assert rows['log-groups'][2] == 'exit-255' and rows['eks-clusters'][2] == 'ResourceNotFoundException'
     assert 'COST-AWS-014' in rows['trusted-advisor'][5]
+    # enrollment Inactive + AccessDeniedException on recommendations -> NOT-ENROLLED, not DENIED
+    assert rows['cost-optimization-hub-recs'][1] == 'NOT-ENROLLED', rows['cost-optimization-hub-recs']
+    assert rows['cost-optimization-hub-recs'][6].startswith('enroll in Cost Optimization Hub first'), rows['cost-optimization-hub-recs']
+    # self-service voice in every hint
+    assert not any('the customer' in v[6] for v in rows.values()), rows
 
     # 4. identity failure -> exit 3, no cost read made, CSV says NOT-RUN
     d, r, ops = run('id-fail', lambda d: [pre, '--out', d / 'run'], CFG)
@@ -118,13 +133,38 @@ print('{}'); sys.exit(0)
     assert all('get-caller-identity' in o for o in ops), ops
     t = list(csv.reader((d / 'run/sheets/read-preflight.csv').open())); assert all(x[4] == 'NOT-RUN' for x in t[1:])
 
+    # 4b. a pinned account that does not match -> exit 3, only the identity call
+    _, r, ops = run('pass', lambda d: [pre, '--tsv', '--account', 'OTHER-ACCOUNT'], CFG)
+    assert r.returncode == 3, (r.returncode, r.stderr)
+    assert ops and all('get-caller-identity' in o for o in ops), ops
+    assert all(v[1] == 'NOT-RUN' and 'does not match' in v[6] for v in rows_of(r).values())
+
+    # 4c. timeouts come from AWS_CONNECT_TIMEOUT / AWS_READ_TIMEOUT
+    base['AWS_CONNECT_TIMEOUT'] = '7'; base['AWS_READ_TIMEOUT'] = '33'
+    _, r, ops = run('pass', lambda d: [pre, '--tsv'], CFG)
+    base.pop('AWS_CONNECT_TIMEOUT'); base.pop('AWS_READ_TIMEOUT')
+    assert r.returncode == 0 and ops, r.stderr
+    for o in ops: assert o[o.index('--cli-connect-timeout') + 1] == '7' and o[o.index('--cli-read-timeout') + 1] == '33', o
+
+    # 4d. two aws targets: SCOUTFLO_TARGET selects one; none selected -> exit 1, no call
+    TWO = ('aws:\n  - label: first\n    profile: profile-one\n    region: region-one\n'
+           '  - label: second\n    profile: profile-two\n    region: region-two\n')
+    _, r, ops = run('pass', lambda d: [pre, '--tsv'], TWO)
+    assert r.returncode == 1 and ops == [] and 'SCOUTFLO_TARGET' in r.stderr, (r.returncode, ops, r.stderr)
+    base['SCOUTFLO_TARGET'] = 'second'
+    _, r, ops = run('pass', lambda d: [pre, '--tsv', '--out', d / 'run'], TWO)
+    base.pop('SCOUTFLO_TARGET')
+    assert r.returncode == 0, r.stderr
+    assert all(o[o.index('--profile') + 1] == 'profile-two' for o in ops), ops
+    assert any(o[o.index('--region') + 1] == 'region-two' for o in ops), ops
+
     # 5. no region -> refuse (exit 1), no AWS call
     _, r, ops = run('pass', lambda d: [pre], 'aws:\n  profile: fixture-profile\n')
     assert r.returncode == 1 and ops == [], (r.returncode, ops)
 
     # 6. doctor: off by default; with --cost-preflight, rows are pass/skipped and exit stays 0
     _, r, ops = run('mixed', lambda d: [doctor, '--out', d / 'out'], CFG)
-    assert r.returncode == 0 and not any('cost-read' in x for x in r.stdout), r.stdout
+    assert r.returncode == 0 and not any('cost-read' in x for x in r.stdout.splitlines()), r.stdout
     assert not any('get-cost-and-usage' in o for o in ops), ops
     _, r, ops = run('mixed', lambda d: [doctor, '--out', d / 'out', '--cost-preflight'], CFG)
     assert r.returncode == 0, (r.returncode, r.stderr)
@@ -133,6 +173,22 @@ print('{}'); sys.exit(0)
     assert len(cr) >= 20 and {x['result'] for x in cr} == {'pass', 'skipped'}, cr
     assert any(x['check'] == 'cost-read:trusted-advisor' and x['hint'].startswith('NEEDS-SUPPORT-PLAN') for x in cr)
     check_flags(ops)
+    # no profile configured: doctor passes --profile "" and the default chain is used
+    _, r, ops = run('pass', lambda d: [doctor, '--out', d / 'out', '--cost-preflight'],
+                    'aws:\n  account_id: SENTINEL-ACCOUNT\n  region: fixture-region\n')
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    assert any('get-cost-and-usage' in o for o in ops), ops
+    assert not any('--profile' in o for o in ops), [o for o in ops if '--profile' in o]
+    assert all(json.loads(x)['result'] == 'pass' for x in r.stdout.splitlines() if json.loads(x)['check'].startswith('cost-read:'))
+    # cost-preflight exits non-zero inside doctor: the row says why, and how to rerun
+    _, r, ops = run('id-second-fail', lambda d: [doctor, '--out', d / 'out', '--cost-preflight'], CFG)
+    assert r.returncode == 0, (r.returncode, r.stderr)
+    pre_row = [json.loads(x) for x in r.stdout.splitlines() if json.loads(x)['check'] == 'cost-read-preflight']
+    assert len(pre_row) == 1 and pre_row[0]['result'] == 'skipped', pre_row
+    h = pre_row[0]['hint']
+    assert 'exit 3' in h and 'identity check failed' in h and 'ExpiredToken' in h, h
+    assert '${CLAUDE_PLUGIN_ROOT}/report-standard/cost-preflight.sh' in h, h
+    assert not any('get-cost-and-usage' in o for o in ops), ops
     # cost_checks false -> no preflight even with the flag
     _, r, ops = run('mixed', lambda d: [doctor, '--out', d / 'out', '--cost-preflight'], CFG + '  cost_checks: false\n')
     assert r.returncode == 0 and not any(json.loads(x)['check'].startswith('cost-read') for x in r.stdout.splitlines())

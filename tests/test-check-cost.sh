@@ -287,6 +287,75 @@ grep -q 'DS-ALPHA' "$BEH/bq.log" && fail "the UNSELECTED target's dataset was qu
 grep -q 'SENTINEL-ALPHA' "$BEH/bq.log" && fail "the UNSELECTED target's project was queried"
 echo "PASS"
 
+echo "Test 25b: a billing-export query never bills without the operator's opt-in"
+# A bq query job bills the bytes it scans to the billing project. Each block dry-runs first
+# (not charged) and runs the real query only with SCOUTFLO_GCP_BQ_ACCEPT_COST=1, always under
+# --maximum_bytes_billed; otherwise it prints the query as customer-run, its figures unknown.
+QC="$WORK/qc"
+mkdir -p "$QC/bin"
+cat > "$QC/bin/bq" <<'STUB'
+#!/bin/sh
+l="bq"; for a in "$@"; do case "$a" in *' '*|*'
+'*) l="$l <sql>" ;; *) l="$l $a" ;; esac; done
+printf '%s\n' "$l" >> "$QLOG"
+case "$1" in
+  ls) [ "${QMODE:-}" = notfound ] && { echo "BigQuery error in ls operation: Not found: Dataset SENTINEL-BILLING:SENTINEL-DATASET"; exit 2; }
+      [ "${QMODE:-}" = empty ] && exit 0
+      echo '[{"tableReference":{"tableId":"gcp_billing_export_resource_v1_STUB"}}]' ;;
+  show) echo '{}' ;;
+  query) case " $* " in
+    *' --dry_run '*) printf 'Query successfully validated. Assuming the tables are not modified,\nrunning this query will process 12345 bytes of data.\n' ;;
+    *) echo '[]' ;; esac ;;
+  *) exit 1 ;;
+esac
+STUB
+printf '#!/bin/sh\necho stub-token\n' > "$QC/bin/gcloud"
+for b in curl aws az kubectl doctl; do printf '#!/bin/sh\nexit 97\n' > "$QC/bin/$b"; done
+chmod +x "$QC/bin/"*
+awk '/^```bash$/{n++; inb=1; next} inb && /^```$/{inb=0; next} inb{print > ("'"$QC"'/blk." n ".sh")}' "$GCPCOST"
+printf 'gcp:\n  project: SENTINEL-PROJECT\n  billing_bq_dataset: SENTINEL-DATASET\n  billing_project: SENTINEL-BILLING\n' > "$QC/c.yaml"
+qrun() { # <accept> [max-bytes]
+  : > "$QC/q.log"; : > "$QC/out"
+  for b in "$QC"/blk.*.sh; do
+    grep -q 'BILLING_DATASET=' "$b" || continue
+    ( cd "$QC" && QLOG="$QC/q.log" PATH="$QC/bin:$PATH" CLAUDE_PLUGIN_ROOT="$ROOT" SCOUTFLO_CONFIG="$QC/c.yaml" \
+        SCOUTFLO_GCP_BQ_ACCEPT_COST="$1" SCOUTFLO_GCP_BQ_MAX_BYTES="${2:-}" sh "$b" >> "$QC/out" 2>&1 || true )
+  done
+}
+qrun 0
+grep '^bq query' "$QC/q.log" | grep -v -q -- '--dry_run' && fail "a non-dry-run query ran without SCOUTFLO_GCP_BQ_ACCEPT_COST=1: $(grep '^bq query' "$QC/q.log" | grep -v -- --dry_run | head -2)"
+NQ=$(grep -c '^bq_read COST-GCP' "$GCPCOST" || true); [ "$NQ" -ge 8 ] || fail "only $NQ billing queries go through bq_read, expected >=8"
+grep '^bq query' "$GCPCOST" | grep -v -q -- '--dry_run' && fail "a billing query is issued outside bq_read"
+[ "$(grep -c 'unknown: not computed. Dry run only: the query scans 12345 bytes, billed to SENTINEL-BILLING' "$QC/out")" -eq "$NQ" ] \
+  || fail "not every query printed its size as customer-run: $(grep -c 'not computed' "$QC/out")/$NQ"
+grep -q 'FROM `SENTINEL-BILLING.SENTINEL-DATASET.gcp_billing_export_resource_v1_STUB`' "$QC/out" || fail "the customer-run query text was not printed"
+qrun 1
+[ "$(grep '^bq query' "$QC/q.log" | grep -v -- '--dry_run' | grep -c -- '--maximum_bytes_billed=10485760')" -eq "$NQ" ] \
+  || fail "with the opt-in, not every query ran under the 10 MiB floor cap: $(grep '^bq query' "$QC/q.log" | grep -v -- --dry_run)"
+grep -q 'not computed' "$QC/out" && fail "an accepted query still reported not computed"
+qrun 1 100
+grep '^bq query' "$QC/q.log" | grep -v -q -- '--dry_run' && fail "a query over SCOUTFLO_GCP_BQ_MAX_BYTES still ran"
+# Live-caught: on a missing dataset `bq ls` prints its error on STDOUT, and on an empty dataset or
+# project it prints nothing (exit 0), not `[]`. Neither may crash a block or silently drop a line.
+qmode() { # <mode> <block> -> output; the block must exit 0
+  ( cd "$QC" && QMODE="$1" QLOG="$QC/q.log" PATH="$QC/bin:$PATH" CLAUDE_PLUGIN_ROOT="$ROOT" SCOUTFLO_CONFIG="$QC/c.yaml" sh "$2" 2>&1 ) \
+    || { echo "FAIL: $(basename "$2") exited non-zero with QMODE=$1" >&2; exit 1; }
+}
+_nf=0
+for b in "$QC"/blk.*.sh; do
+  grep -q 'BILLING_DATASET=' "$b" || continue
+  _o=$(qmode notfound "$b")
+  case "$_o" in *'parse error'*) fail "bq ls error text reached jq: $_o" ;; esac
+  case "$_o" in *'unknown: bq ls denied or not found'*) _nf=$((_nf+1)) ;; esac
+done
+[ "$_nf" -ge 10 ] || fail "only $_nf billing blocks said 'unknown: bq ls denied or not found' on a missing dataset, expected >=10"
+B42=$(grep -l 'focus dataset(s)' "$QC"/blk.*.sh | head -1); [ -n "$B42" ] || fail "COST-GCP-042 block not found"
+_o=$(qmode empty "$B42")
+for line in 'standard: absent' 'detailed: absent' 'pricing: absent' 'focus: absent'; do
+  printf '%s\n' "$_o" | grep -q "^$line" || fail "COST-GCP-042 dropped '$line' on an empty dataset: $_o"
+done
+echo "PASS"
+
 echo "PASS"
 
 
@@ -656,6 +725,63 @@ method | jq '.findings[1].savings_range={low:-50,realistic:-50,stretch:-50,curre
   | .summary.revisions += [{at:"2026-12-09",reason:"support-end surcharge found",low:290,realistic:290,stretch:290}]' > "$WORK/f.json"
 expect_ok "a cost increase shown as negative savings rejected"
 good > "$WORK/f.json"; expect_ok "historical report must not need field-method fields"
+echo "PASS"
+
+echo "Test 37: resource_ids (0.1.262+) — required on counted rows, well-formed whenever present"
+# method() is the 0.1.257 field-method report: rows 0 and 1 are counted, row 2 is a
+# double_count_of duplicate. A 0.1.261 report without resource_ids still validates.
+method | jq '.toolkit_version="0.1.261"' > "$WORK/f.json"
+expect_ok "a 0.1.261 report without resource_ids rejected"
+ledger() {
+  method | jq '.toolkit_version="0.1.262"
+    | .findings[0].resource_ids=["db-primary"]
+    | .findings[1].resource_ids=["vol-0a1"]'
+}
+ledger > "$WORK/f.json"; expect_ok "a 0.1.262 report with resource_ids on its counted rows rejected"
+ledger | jq '.findings[2].resource_ids=["arn:aws:rds:region:SENTINEL-ACCOUNT:db:db-primary"]' > "$WORK/f.json"
+expect_ok "resource_ids on a duplicate row (allowed, not required) rejected"
+ledger | jq '.findings += [{id:"COST-AWS-040",title:"presence fact",provider:"aws",area:"cost-optimization",signal:"idle-resource",status:"validated-live",
+    affected:["eip-1 (unattached)"],estimated_monthly_savings_usd:null,savings_source:null,
+    evidence:[{check:"eip",command:"aws ec2 describe-addresses",observed:"1 unattached"}],recommendation:"release it",
+    savings_range:null,figure_label:null,timing:null,decision:null,gate:null,double_count_of:null}]
+  | .summary.opportunities_total=4 | .summary.presence_fact_opportunities=3' > "$WORK/f.json"
+expect_ok "a 0.1.262 presence-fact row without resource_ids rejected"
+for mutation in \
+  'del(.findings[0].resource_ids)' \
+  '.findings[1].resource_ids=[]' \
+  '.findings[1].resource_ids=null' \
+  '.findings[0].resource_ids=["db primary"]' \
+  '.findings[0].resource_ids=["db-primary (db.r5.xlarge)"]' \
+  '.findings[1].resource_ids=[""]' \
+  '.findings[1].resource_ids=[7]' \
+  '.findings[1].resource_ids="vol-0a1"'; do
+  ledger | jq "$mutation" > "$WORK/f.json"; expect_fail "resource_ids defect accepted: $mutation"
+done
+# Shape is checked on any version: a 0.1.261 file with bad ids still fails.
+method | jq '.toolkit_version="0.1.261" | .findings[0].resource_ids=["db primary"]' > "$WORK/f.json"
+expect_fail "whitespace in resource_ids accepted on a pre-0.1.262 file"
+method | jq '.toolkit_version="0.1.261" | .findings[1].resource_ids=[""]' > "$WORK/f.json"
+expect_fail "empty resource_ids string accepted on a pre-0.1.262 file"
+echo "PASS"
+
+echo "Test 38: savings never exceed the billed spend of the audited scope (0.1.262+)"
+ledger | jq '.summary.savings_build_up.stretch as $s | .summary.observed_monthly_spend={amount:($s+1000),currency:"USD",period:"2026-11",source:"billing export"}
+  | .summary.savings_pct_of_spend=(.summary.monthly_savings_identified_usd / .summary.observed_monthly_spend.amount * 100)' > "$WORK/f.json"
+expect_ok "a build-up below the bill rejected"
+ledger | jq '.summary.savings_build_up.realistic as $r | .summary.observed_monthly_spend={amount:($r-1),currency:"USD",period:"2026-11",source:"billing export"}
+  | .summary.savings_pct_of_spend=(.summary.monthly_savings_identified_usd / .summary.observed_monthly_spend.amount * 100)' > "$WORK/f.json"
+expect_fail "a realistic build-up larger than the bill accepted"
+# Older files and unknown spend are not judged.
+ledger | jq '.toolkit_version="0.1.261" | .summary.savings_build_up.realistic as $r | .summary.observed_monthly_spend={amount:($r-1),currency:"USD",period:"2026-11",source:"billing export"}
+  | .summary.savings_pct_of_spend=(.summary.monthly_savings_identified_usd / .summary.observed_monthly_spend.amount * 100) | del(.findings[].resource_ids)' > "$WORK/f.json"
+expect_ok "a 0.1.261 report judged by the 0.1.262 spend cap"
+ledger | jq '.providers_covered=["aws","gcp"] | .providers_excluded=[.providers_excluded[] | select(.provider != "gcp")] | .summary.savings_build_up.realistic as $r | .summary.observed_monthly_spend={amount:($r-1),currency:"USD",period:"2026-11",source:"gcp billing export"}
+  | .summary.savings_pct_of_spend=(.summary.monthly_savings_identified_usd / .summary.observed_monthly_spend.amount * 100)' > "$WORK/f.json"
+expect_ok "a multi-provider run judged against one provider's bill"
+ledger | jq '.summary.observed_monthly_spend={amount:0,currency:"USD",period:"2026-11",source:"billing export, net of credits"} | .summary.savings_pct_of_spend=null' > "$WORK/f.json"
+expect_ok "a zero net bill (credits) judged by the spend cap"
+ledger | jq '.findings[0].resource_ids=["arn:aws:iam::SENTINEL-ACCOUNT:role/a,b"]' > "$WORK/f.json"
+expect_fail "a comma inside a 0.1.262 resource id accepted"
 echo "PASS"
 
 echo "=== check-cost self-test passed ==="

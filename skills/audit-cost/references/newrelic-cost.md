@@ -34,26 +34,62 @@ from `bytecountestimate()` alone and says which source the numbers came from.
 
 ## 4. Conventions
 
-- All reads go through the same `nrq`/`nrql` helper as `audit-newrelic`
-  (references section 1): 200+JSON asserted, mutations rejected, sequential.
+- All reads go through the same `nrq` helper as `audit-newrelic`
+  (references section 1), defined in the block below so it runs in a fresh shell:
+  200+JSON asserted, mutations rejected, sequential. A failed read prints
+  `unknown`, never an empty result.
 - Sum COMPLETE days only when projecting; a partial day extrapolated silently is
   an invented number.
-- Findings carry `COST-NR-NNN` ids, `scoring_scope: "non-scored"`,
-  `points_recoverable: 0`.
+- Findings carry `COST-NR-NNN` ids.
 
 ## 5. The reads
 
 ```bash
+set -eu
+# Target, region host and key come from toolkit.yaml (the same keys audit-newrelic reads).
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+SCOUTFLO_ENV="${SCOUTFLO_ENV_FILE:-}"; [ -n "$SCOUTFLO_ENV" ] || { if [ -f "./.scoutflo/env" ]; then SCOUTFLO_ENV="./.scoutflo/env"; else SCOUTFLO_ENV="$HOME/.scoutflo/env"; fi; }
+[ -f "$SCOUTFLO_ENV" ] && . "$SCOUTFLO_ENV" || true
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; NR_IDX=0
+if [ "$(sh "$TT" "$CFG" newrelic kind)" = seq ]; then NR_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" newrelic count)" ]; do [ "$(sh "$TT" "$CFG" newrelic label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && NR_IDX=$_i; _i=$((_i+1)); done; [ -n "$NR_IDX" ] || { echo "select a newrelic target with SCOUTFLO_TARGET"; exit 1; }; fi
+NR_ACCT=$(sh "$TT" "$CFG" newrelic get "$NR_IDX" account_id)
+[ -n "$NR_ACCT" ] || { echo "set newrelic.account_id in $CFG"; exit 1; }
+NR_REGION=$(sh "$TT" "$CFG" newrelic get "$NR_IDX" region); NR_REGION="${NR_REGION:-US}"
+case "$NR_REGION" in US|us) NR_API_HOST="api.newrelic.com" ;; EU|eu) NR_API_HOST="api.eu.newrelic.com" ;; *) echo "newrelic.region must be US or EU (got '${NR_REGION}')"; exit 1 ;; esac
+NR_KEY_VAR=$(sh "$TT" "$CFG" newrelic get "$NR_IDX" api_key_env); NR_KEY_VAR="${NR_KEY_VAR:-NEW_RELIC_USER_API_KEY}"
+NEW_RELIC_USER_KEY="$(printenv "$NR_KEY_VAR" 2>/dev/null || true)"
+[ -n "$NEW_RELIC_USER_KEY" ] || { echo "COST-NR excluded: ${NR_KEY_VAR} (newrelic.api_key_env) not set"; exit 0; }
+# nrq: the audit-newrelic helper (200 + JSON asserted, mutations refused). Never prints the key.
+nrq() {
+  case "$1" in mutation*|*" mutation "*) echo "FORBIDDEN: mutation document" >&2; return 1;; esac
+  _b="$(mktemp)"
+  _m="$(curl -s -o "$_b" -w '%{http_code} %{content_type}' --max-time 30 \
+    -X POST "https://${NR_API_HOST}/graphql" \
+    -H 'Content-Type: application/json' -H "API-Key: ${NEW_RELIC_USER_KEY}" \
+    --data "$(jq -n --arg q "$1" '{query:$q}')")" || { rm -f "$_b"; echo "transport error" >&2; return 1; }
+  _c="${_m%% *}"; _ct="${_m#* }"
+  [ "$_c" = "200" ] && printf '%s' "$_ct" | grep -qi json && jq -e '.data' "$_b" >/dev/null 2>&1 \
+    || { echo "nrq failed: HTTP ${_c}" >&2; rm -f "$_b"; return 1; }
+  cat "$_b"; rm -f "$_b"
+}
+# nrql ID NRQL: the .results array of an account-scoped NRQL read, or "<ID> unknown". Capture first.
+nrql() {
+  if _r=$(nrq "query { actor { account(id: ${NR_ACCT}) { nrql(query: \"$2\") { results } } } }") \
+     && printf '%s' "$_r" | jq -e '.data.actor.account.nrql.results | type == "array"' >/dev/null 2>&1; then
+    printf '%s' "$_r" | jq -c '.data.actor.account.nrql.results'
+  else echo "$1 unknown: NRQL read failed: $2"; fi
+}
+
 # COST-NR-001: billed GB by source (30d) + the live per-signal rate (1d).
-nrql "SELECT sum(GigabytesIngested) FROM NrConsumption FACET usageMetric SINCE 30 days ago LIMIT 20"
-nrql "SELECT bytecountestimate()/1e9 AS gb FROM Metric SINCE 1 day ago"
-nrql "SELECT bytecountestimate()/1e9 AS gb FROM Span SINCE 1 day ago"
-nrql "SELECT bytecountestimate()/1e9 AS gb FROM Log SINCE 1 day ago"
+nrql COST-NR-001 "SELECT sum(GigabytesIngested) FROM NrConsumption FACET usageMetric SINCE 30 days ago LIMIT 20"
+nrql COST-NR-001 "SELECT bytecountestimate()/1e9 AS gb FROM Metric SINCE 1 day ago"
+nrql COST-NR-001 "SELECT bytecountestimate()/1e9 AS gb FROM Span SINCE 1 day ago"
+nrql COST-NR-001 "SELECT bytecountestimate()/1e9 AS gb FROM Log SINCE 1 day ago"
 
 # COST-NR-002: contributors inside the dominant signal (run the one that dominates).
-nrql "SELECT bytecountestimate()/1e9 AS gb FROM Metric FACET metricName SINCE 1 day ago LIMIT 15"
-nrql "SELECT bytecountestimate()/1e9 AS gb FROM Log FACET service.name SINCE 1 day ago LIMIT 15"
-nrql "SELECT bytecountestimate()/1e9 AS gb FROM Span FACET service.name SINCE 1 day ago LIMIT 15"
+nrql COST-NR-002 "SELECT bytecountestimate()/1e9 AS gb FROM Metric FACET metricName SINCE 1 day ago LIMIT 15"
+nrql COST-NR-002 "SELECT bytecountestimate()/1e9 AS gb FROM Log FACET service.name SINCE 1 day ago LIMIT 15"
+nrql COST-NR-002 "SELECT bytecountestimate()/1e9 AS gb FROM Span FACET service.name SINCE 1 day ago LIMIT 15"
 
 # COST-NR-003: projection = (30d NrConsumption total when complete, else live rate x 30) vs the cap.
 ```

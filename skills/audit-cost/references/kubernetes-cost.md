@@ -1,6 +1,6 @@
 # audit-cost: Kubernetes Cost & Resource-Efficiency Check Catalog
 
-Runnable, read-only checks for the Kubernetes provider section of [audit-cost](../SKILL.md). This provider is **not scored** and does not enter any `score.categories`/`score.excluded`: every finding carries `points_recoverable: 0` and `area: cost-optimization`. IDs are `COST-K8S-NNN`, a permanent registered prefix; a retired check keeps its number and it is never reused.
+Runnable, read-only checks for the Kubernetes provider section of [audit-cost](../SKILL.md). This provider is **not scored** and does not enter any `score.categories`/`score.excluded`: every finding carries `area: cost-optimization`. IDs are `COST-K8S-NNN`, a permanent registered prefix; a retired check keeps its number and it is never reused.
 
 **Maturity note (v1):** the Kubernetes cost provider is authored but **not yet live-proven** end to end (AWS and GCP are the proven targets). Treat its commands as correct-by-construction and verify against your cluster before quoting a finding.
 
@@ -79,10 +79,16 @@ Expected: `reachability: pass -`. A `skipped <reason>` on `metrics` renders the 
 - Thresholds and namespace classifications below are **examples, tune to your cluster**; named defaults live in section 12. All placeholders are marked with a trailing comment tying them to a `toolkit.yaml` key.
 
 ```bash
-# --- config placeholders (from toolkit.yaml) — set before running any block ---
-KUBE_CONTEXT="my-cluster"                 # kubernetes.context (REQUIRED, explicit target)
-PROM_URL="http://localhost:9090"          # kubernetes.prometheus_url (optional; enables windowed ratios)
-COST_URL="http://localhost:9090/model"    # kubernetes.cost_integration_url (optional; Kubecost /model or OpenCost /allocation base)
+# --- config (from toolkit.yaml) — every block below resolves these itself ---
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
+PROM_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" prometheus_url); PROM_URL="${PROM_URL%/}"   # kubernetes.prometheus_url (optional)
+# promq QUERY: print the Prometheus answer, or return 1 when the URL is unset or the read failed.
+promq() { [ -n "$PROM_URL" ] || return 1; _q=$(curl -fsSG --max-time 60 "$PROM_URL/api/v1/query" --data-urlencode "query=$1") || return 1; printf '%s' "$_q" | jq -e '.status == "success"' >/dev/null 2>&1 || return 1; printf '%s' "$_q"; }
+COST_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" cost_integration_url); COST_URL="${COST_URL%/}"   # kubernetes.cost_integration_url (optional)
 WINDOW="7d"                               # observation window for sustained-usage claims
 OVERPROVISION_RATIO="0.30"                # usage/request below this over WINDOW = over-provisioned (example)
 IDLE_PVC_USED_RATIO="0.10"                # used/capacity below this = oversized PVC (example)
@@ -97,28 +103,33 @@ The core Kubernetes cost signal: a container **reserves** far more CPU/memory th
 
 ```bash
 set -eu
-PROM_URL="http://localhost:9090"   # kubernetes metrics source (Prometheus); or use kubectl top
 WINDOW="7d"                        # analysis window; tune to your workloads
 OVERPROVISION_RATIO="0.3"          # flag when usage < this fraction of requests over WINDOW; tune
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+PROM_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" prometheus_url); PROM_URL="${PROM_URL%/}"   # kubernetes.prometheus_url (optional)
+# promq QUERY: print the Prometheus answer, or return 1 when the URL is unset or the read failed.
+promq() { [ -n "$PROM_URL" ] || return 1; _q=$(curl -fsSG --max-time 60 "$PROM_URL/api/v1/query" --data-urlencode "query=$1") || return 1; printf '%s' "$_q" | jq -e '.status == "success"' >/dev/null 2>&1 || return 1; printf '%s' "$_q"; }
 # CPU: p95 usage over WINDOW vs request, per pod/container. Ratio well below 1.0 = over-provisioned.
-curl -sG "$PROM_URL/api/v1/query" \
-  --data-urlencode "query=
+if Q=$(promq "
     quantile_over_time(0.95,
       rate(container_cpu_usage_seconds_total{container!=\"\",container!=\"POD\",namespace!=\"\"}[5m])[${WINDOW}:5m]
     )
     / on(namespace,pod,container) group_left
-    kube_pod_container_resource_requests{resource=\"cpu\"}" \
-  | jq -r '.data.result[] | select((.value[1]|tonumber) < '"$OVERPROVISION_RATIO"')
+    kube_pod_container_resource_requests{resource=\"cpu\"}"); then
+  printf '%s' "$Q" | jq -r '.data.result[] | select((.value[1]|tonumber) < '"$OVERPROVISION_RATIO"')
            | "\(.metric.namespace)/\(.metric.pod)/\(.metric.container)\tcpu_usage/request=\(.value[1]|tonumber|.*1000|round/1000)"'
+else echo "COST-K8S-001 unknown: kubernetes.prometheus_url not set or the CPU query failed"; fi
 
 # Memory: max working-set over WINDOW vs request (memory is not compressible — use max, not p95).
-curl -sG "$PROM_URL/api/v1/query" \
-  --data-urlencode "query=
+if Q=$(promq "
     max_over_time(container_memory_working_set_bytes{container!=\"\",container!=\"POD\",namespace!=\"\"}[${WINDOW}])
     / on(namespace,pod,container) group_left
-    kube_pod_container_resource_requests{resource=\"memory\"}" \
-  | jq -r '.data.result[] | select((.value[1]|tonumber) < '"$OVERPROVISION_RATIO"')
+    kube_pod_container_resource_requests{resource=\"memory\"}"); then
+  printf '%s' "$Q" | jq -r '.data.result[] | select((.value[1]|tonumber) < '"$OVERPROVISION_RATIO"')
            | "\(.metric.namespace)/\(.metric.pod)/\(.metric.container)\tmem_max/request=\(.value[1]|tonumber|.*1000|round/1000)"'
+else echo "COST-K8S-001 unknown: kubernetes.prometheus_url not set or the memory query failed"; fi
 ```
 
 **Cloud Monitoring path (GKE — a real window, with nothing to install).** When no
@@ -196,11 +207,16 @@ the pod spec, then compute the ratio yourself. Label it a snapshot:
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 # Current per-container usage (instantaneous). Header dropped; columns: NAMESPACE POD NAME CPU(cores) MEM(bytes).
-kubectl --context "$KUBE_CONTEXT" top pod -A --containers --no-headers
+kubectl --context "$KUBE_CONTEXT" top pod -A --containers --no-headers 2>/dev/null || echo "COST-K8S-001 unknown: metrics-server did not answer"
 # Per-container requests to compare against.
-kubectl --context "$KUBE_CONTEXT" get pods -A -o json \
+PODS=$(kubectl --context "$KUBE_CONTEXT" get pods -A -o json 2>/dev/null) || { echo "COST-K8S-001 unknown: pod read failed"; exit 0; }
+printf '%s' "$PODS" \
   | jq -r '.items[] | . as $p | $p.spec.containers[]
            | "\($p.metadata.namespace)/\($p.metadata.name)/\(.name)\tcpu_req=\(.resources.requests.cpu // "none")\tmem_req=\(.resources.requests.memory // "none")"'
 ```
@@ -213,15 +229,22 @@ A container with **no** CPU/memory request is scheduled as BestEffort/Burstable 
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 SYS_NS_REGEX="^(kube-system|kube-node-lease|kube-public|gke-|gmp-|gke-managed-)"  # system namespaces excluded from findings
-kubectl --context "$KUBE_CONTEXT" get deploy,sts,ds,cronjob -A -o json \
+W=$(kubectl --context "$KUBE_CONTEXT" get deploy,sts,ds,cronjob -A -o json 2>/dev/null) || { echo "COST-K8S-002 unknown: workload read failed"; exit 0; }
+printf '%s' "$W" | jq -e '.items | type == "array"' >/dev/null 2>&1 || { echo "COST-K8S-002 unknown: workload read returned no items list"; exit 0; }
+# jq into a variable first: an empty result means "every workload sets requests", so a jq failure must not look empty.
+OUT=$(printf '%s' "$W" \
   | jq -r '.items[]
       | . as $w
       | ($w.spec.template.spec.containers // $w.spec.jobTemplate.spec.template.spec.containers // [])[]?
       | select(.resources.requests.cpu == null or .resources.requests.memory == null)
-      | "\($w.kind)/\($w.metadata.namespace)/\($w.metadata.name)\tcontainer=\(.name)\tcpu_req=\(.resources.requests.cpu // "NONE")\tmem_req=\(.resources.requests.memory // "NONE")"' \
-  | grep -Ev "$SYS_NS_REGEX" || true
+      | "\($w.kind)/\($w.metadata.namespace)/\($w.metadata.name)\tcontainer=\(.name)\tcpu_req=\(.resources.requests.cpu // "NONE")\tmem_req=\(.resources.requests.memory // "NONE")"') || { echo "COST-K8S-002 unknown: workload parse failed"; exit 0; }
+[ -z "$OUT" ] || printf '%s\n' "$OUT" | grep -Ev "$SYS_NS_REGEX" || true
 ```
 
 Expected: an empty result is healthy. Any line names a workload, container, and which request is missing (`NONE`). Report each as a presence fact, no dollar. Exclude system namespaces via `SYS_NS_REGEX`. A workload missing only limits (requests present) is out of scope for cost — that is a reliability concern handled by `audit-kubernetes` K8S-004, not here.
@@ -234,33 +257,46 @@ Two distinct signals on the same object, both billable disk:
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
+TMP=$(mktemp -d)
 # All PVCs with capacity and phase.
-kubectl --context "$KUBE_CONTEXT" get pvc -A -o json \
+PVC=$(kubectl --context "$KUBE_CONTEXT" get pvc -A -o json 2>/dev/null) || { echo "COST-K8S-003 unknown: PVC read failed"; exit 0; }
+printf '%s' "$PVC" \
   | jq -r '.items[] | "\(.metadata.namespace)/\(.metadata.name)\tphase=\(.status.phase)\tcap=\(.status.capacity.storage // .spec.resources.requests.storage)\tsc=\(.spec.storageClassName // "default")"' \
-  | sort > /tmp/all-pvcs.tsv
+  | sort > "$TMP/all-pvcs.tsv"
 # PVCs actually referenced by a pod volume.
-kubectl --context "$KUBE_CONTEXT" get pods -A -o json \
+PODS=$(kubectl --context "$KUBE_CONTEXT" get pods -A -o json 2>/dev/null) || { echo "COST-K8S-003 unknown: pod read failed; mounted PVCs not known"; exit 0; }
+printf '%s' "$PODS" \
   | jq -r '.items[] | .metadata.namespace as $ns | .spec.volumes[]? | select(.persistentVolumeClaim) | "\($ns)/\(.persistentVolumeClaim.claimName)"' \
-  | sort -u > /tmp/mounted-pvcs.tsv
+  | sort -u > "$TMP/mounted-pvcs.tsv"
 # The difference: bound PVCs no running pod mounts (candidate idle disk).
-awk -F'\t' 'NR==FNR{m[$1]=1; next} !($1 in m)' /tmp/mounted-pvcs.tsv /tmp/all-pvcs.tsv
+awk -F'\t' 'NR==FNR{m[$1]=1; next} !($1 in m)' "$TMP/mounted-pvcs.tsv" "$TMP/all-pvcs.tsv"
+rm -rf "$TMP"
 ```
 
 **7b. Oversized PVCs — allocated capacity far above used (ratio fact, needs Prometheus kubelet volume stats):**
 
 ```bash
 set -eu
-PROM_URL="http://localhost:9090"   # kubernetes metrics source (Prometheus); or use kubectl top
 WINDOW="7d"                        # analysis window; tune to your workloads
 IDLE_PVC_USED_RATIO="0.1"          # flag a PVC when used < this fraction of capacity; tune
-curl -sG "$PROM_URL/api/v1/query" \
-  --data-urlencode "query=
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+PROM_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" prometheus_url); PROM_URL="${PROM_URL%/}"   # kubernetes.prometheus_url (optional)
+# promq QUERY: print the Prometheus answer, or return 1 when the URL is unset or the read failed.
+promq() { [ -n "$PROM_URL" ] || return 1; _q=$(curl -fsSG --max-time 60 "$PROM_URL/api/v1/query" --data-urlencode "query=$1") || return 1; printf '%s' "$_q" | jq -e '.status == "success"' >/dev/null 2>&1 || return 1; printf '%s' "$_q"; }
+if Q=$(promq "
     max_over_time(kubelet_volume_stats_used_bytes[${WINDOW}])
     / on(namespace,persistentvolumeclaim) group_left
-    kubelet_volume_stats_capacity_bytes" \
-  | jq -r '.data.result[] | select((.value[1]|tonumber) < '"$IDLE_PVC_USED_RATIO"')
+    kubelet_volume_stats_capacity_bytes"); then
+  printf '%s' "$Q" | jq -r '.data.result[] | select((.value[1]|tonumber) < '"$IDLE_PVC_USED_RATIO"')
            | "\(.metric.namespace)/\(.metric.persistentvolumeclaim)\tused/capacity=\(.value[1]|tonumber|.*1000|round/1000)"'
+else echo "COST-K8S-003 unknown: kubernetes.prometheus_url not set or the volume query failed"; fi
 ```
 
 Expected (7a): PVCs whose claim never appears in a pod volume — name each with capacity, storageClass, and phase. A `StatefulSet` PVC intentionally retained between rollouts is *not* automatically idle; cross-check whether a matching StatefulSet exists before flagging. Expected (7b): PVCs whose peak used bytes are a small fraction of capacity — report the `used/capacity` ratio, the PVC name, and its capacity. No dollar in either case: the PVC's cost lives in the cloud disk it binds, which Kubernetes does not price.
@@ -271,30 +307,43 @@ A statically over-scaled Deployment, or an HPA whose `minReplicas` never lets it
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 SYS_NS_REGEX="^(kube-system|kube-node-lease|kube-public|gke-|gmp-|gke-managed-)"  # system namespaces excluded from findings
 # Static replica counts.
-kubectl --context "$KUBE_CONTEXT" get deploy -A -o json \
-  | jq -r '.items[] | "\(.metadata.namespace)/\(.metadata.name)\treplicas=\(.spec.replicas // 1)\tready=\(.status.readyReplicas // 0)"' \
-  | grep -Ev "$SYS_NS_REGEX" || true
+D=$(kubectl --context "$KUBE_CONTEXT" get deploy -A -o json 2>/dev/null) || { echo "COST-K8S-004 unknown: deployment read failed"; exit 0; }
+printf '%s' "$D" | jq -e '.items | type == "array"' >/dev/null 2>&1 || { echo "COST-K8S-004 unknown: deployment read returned no items list"; exit 0; }
+OUT=$(printf '%s' "$D" \
+  | jq -r '.items[] | "\(.metadata.namespace)/\(.metadata.name)\treplicas=\(.spec.replicas // 1)\tready=\(.status.readyReplicas // 0)"') \
+  || { echo "COST-K8S-004 unknown: deployment parse failed"; exit 0; }
+[ -z "$OUT" ] || printf '%s\n' "$OUT" | grep -Ev "$SYS_NS_REGEX" || true
 # HPAs: is the controller pinned at its floor the whole time?
-kubectl --context "$KUBE_CONTEXT" get hpa -A -o json \
+if H=$(kubectl --context "$KUBE_CONTEXT" get hpa -A -o json 2>/dev/null) && printf '%s' "$H" | jq -e '.items | type == "array"' >/dev/null 2>&1; then printf '%s' "$H" \
   | jq -r '.items[] | "\(.metadata.namespace)/\(.metadata.name)\tmin=\(.spec.minReplicas // 1)\tmax=\(.spec.maxReplicas)\tcurrent=\(.status.currentReplicas)\tdesired=\(.status.desiredReplicas)"'
+else echo "COST-K8S-004 unknown: HPA read failed or returned no items list"; fi
 ```
 
 Confirm sustained low load before flagging (Prometheus — is aggregate usage a small fraction of the fleet's total request over `WINDOW`?):
 
 ```bash
 set -eu
-PROM_URL="http://localhost:9090"   # kubernetes metrics source (Prometheus); or use kubectl top
 WINDOW="7d"                        # analysis window; tune to your workloads
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+PROM_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" prometheus_url); PROM_URL="${PROM_URL%/}"   # kubernetes.prometheus_url (optional)
+# promq QUERY: print the Prometheus answer, or return 1 when the URL is unset or the read failed.
+promq() { [ -n "$PROM_URL" ] || return 1; _q=$(curl -fsSG --max-time 60 "$PROM_URL/api/v1/query" --data-urlencode "query=$1") || return 1; printf '%s' "$_q" | jq -e '.status == "success"' >/dev/null 2>&1 || return 1; printf '%s' "$_q"; }
 # Per-workload: aggregate CPU usage vs (replicas x per-pod request), over WINDOW, expressed as a fraction.
-curl -sG "$PROM_URL/api/v1/query" \
-  --data-urlencode "query=
+if Q=$(promq "
     sum by (namespace) (quantile_over_time(0.95, rate(container_cpu_usage_seconds_total{container!=\"\",container!=\"POD\"}[5m])[${WINDOW}:5m]))
     / on(namespace) group_left
-    sum by (namespace) (kube_pod_container_resource_requests{resource=\"cpu\"})" \
-  | jq -r '.data.result[] | "\(.metric.namespace)\tfleet_usage/request=\(.value[1]|tonumber|.*1000|round/1000)"'
+    sum by (namespace) (kube_pod_container_resource_requests{resource=\"cpu\"})"); then
+  printf '%s' "$Q" | jq -r '.data.result[] | "\(.metric.namespace)\tfleet_usage/request=\(.value[1]|tonumber|.*1000|round/1000)"'
+else echo "COST-K8S-004 unknown: kubernetes.prometheus_url not set or the fleet query failed"; fi
 ```
 
 Expected: a Deployment with `replicas=10, ready=10` whose fleet p95 usage is a small fraction of its total request, or an HPA where `min == current == desired` for the whole window with per-pod utilization far below the HPA target — the floor is set too high. **Report the replica count, the observed fleet-usage-to-request ratio, and (for HPAs) that `desired` has been pinned at `min`.** No dollar. A deliberately over-provisioned floor for burst headroom or quorum (e.g. a 3-node etcd/Zookeeper) is *not* a finding — note the intent when the workload is clearly stateful/quorum-bound.
@@ -305,8 +354,13 @@ A PV in `Released` (its PVC was deleted but the PV's reclaim policy is `Retain`)
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
-kubectl --context "$KUBE_CONTEXT" get pv -o json \
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
+PV=$(kubectl --context "$KUBE_CONTEXT" get pv -o json 2>/dev/null) || { echo "COST-K8S-005 unknown: PV read failed"; exit 0; }
+printf '%s' "$PV" \
   | jq -r '.items[]
       | select(.status.phase=="Released" or .status.phase=="Available")
       | "\(.metadata.name)\tphase=\(.status.phase)\tcap=\(.spec.capacity.storage)\treclaim=\(.spec.persistentVolumeReclaimPolicy)\tsc=\(.spec.storageClassName // "")\tdisk=\((.spec.csi.volumeHandle // .spec.awsElasticBlockStore.volumeID // .spec.gcePersistentDisk.pdName // "n/a"))\tcreated=\(.metadata.creationTimestamp)"'
@@ -320,16 +374,24 @@ Finished Jobs and their Pods that have no `ttlSecondsAfterFinished` linger indef
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 # Finished Jobs with no TTL to auto-clean them.
-kubectl --context "$KUBE_CONTEXT" get jobs -A -o json \
+J=$(kubectl --context "$KUBE_CONTEXT" get jobs -A -o json 2>/dev/null) || { echo "COST-K8S-006 unknown: job read failed"; exit 0; }
+printf '%s' "$J" \
   | jq -r '.items[]
       | select(((.status.succeeded // 0) >= 1) or ((.status.failed // 0) >= 1))
       | select(.spec.ttlSecondsAfterFinished == null)
       | "\(.metadata.namespace)/\(.metadata.name)\tsucceeded=\(.status.succeeded // 0)\tfailed=\(.status.failed // 0)\tcompleted=\(.status.completionTime // "n/a")\tttl=none"'
 # Leftover terminal pods still occupying etcd/scheduler records.
-echo "Succeeded pods: $(kubectl --context "$KUBE_CONTEXT" get pods -A --field-selector=status.phase=Succeeded -o json | jq '.items | length')"
-echo "Failed pods:    $(kubectl --context "$KUBE_CONTEXT" get pods -A --field-selector=status.phase=Failed    -o json | jq '.items | length')"
+for ph in Succeeded Failed; do
+  if T=$(kubectl --context "$KUBE_CONTEXT" get pods -A --field-selector=status.phase=$ph -o json 2>/dev/null); then
+    echo "$ph pods: $(printf '%s' "$T" | jq '.items | length')"
+  else echo "$ph pods: unknown (pod read failed)"; fi
+done
 ```
 
 Expected: an empty Job list and low terminal-pod counts are healthy. Report each finished Job with no TTL (name, succeeded/failed counts, completion time) and the terminal-pod totals as a presence fact, no dollar. A CronJob's `successfulJobsHistoryLimit`/`failedJobsHistoryLimit` intentionally keeps a small number of recent Jobs — do not flag those retained within the configured limit; flag only accumulation beyond the limit or Jobs from CronJobs with no history limit set.
@@ -340,19 +402,26 @@ Where the actual cloud dollars are: nodes whose summed pod **requests** (and obs
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
-PROM_URL="http://localhost:9090"   # kubernetes metrics source (Prometheus); or use kubectl top
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
+PROM_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" prometheus_url); PROM_URL="${PROM_URL%/}"   # kubernetes.prometheus_url (optional)
+# promq QUERY: print the Prometheus answer, or return 1 when the URL is unset or the read failed.
+promq() { [ -n "$PROM_URL" ] || return 1; _q=$(curl -fsSG --max-time 60 "$PROM_URL/api/v1/query" --data-urlencode "query=$1") || return 1; printf '%s' "$_q" | jq -e '.status == "success"' >/dev/null 2>&1 || return 1; printf '%s' "$_q"; }
 # Per-node allocatable and instance type.
-kubectl --context "$KUBE_CONTEXT" get nodes -o json \
+N=$(kubectl --context "$KUBE_CONTEXT" get nodes -o json 2>/dev/null) || { echo "COST-K8S-007 unknown: node read failed"; exit 0; }
+printf '%s' "$N" \
   | jq -r '.items[] | "\(.metadata.name)\ttype=\(.metadata.labels["node.kubernetes.io/instance-type"] // .metadata.labels["beta.kubernetes.io/instance-type"] // "unknown")\tcpu_alloc=\(.status.allocatable.cpu)\tmem_alloc=\(.status.allocatable.memory)"'
 # Actual per-node usage (metrics-server snapshot).
 kubectl --context "$KUBE_CONTEXT" top nodes --no-headers 2>/dev/null || echo "kubectl top nodes unavailable — metrics-server not installed; COST-K8S-007 uses the reservation ratio below only"
 # Cluster-wide reservation ratio over WINDOW (Prometheus): total pod CPU requests / total allocatable CPU.
-curl -sG "$PROM_URL/api/v1/query" \
-  --data-urlencode "query=
+if Q=$(promq "
     sum(kube_pod_container_resource_requests{resource=\"cpu\", node!=\"\"})
-    / sum(kube_node_status_allocatable{resource=\"cpu\"})" \
-  | jq -r '.data.result[] | "cluster cpu requests/allocatable = \(.value[1]|tonumber|.*1000|round/1000)"'
+    / sum(kube_node_status_allocatable{resource=\"cpu\"})"); then
+  printf '%s' "$Q" | jq -r '.data.result[] | "cluster cpu requests/allocatable = \(.value[1]|tonumber|.*1000|round/1000)"'
+else echo "COST-K8S-007 unknown: kubernetes.prometheus_url not set or the reservation query failed"; fi
 # node!="" is load-bearing: kube_pod_container_resource_requests includes PENDING/unschedulable
 # pods (node="") whose requests are not actually reserved on any node. Counting them (confirmed
 # live: 64 cores of pending requests made the ratio 6.08 > 1) inverts the surplus-node formula
@@ -375,27 +444,35 @@ The **only** native-dollar check, and only when `kubernetes.cost_integration_url
 
 ```bash
 set -eu
-COST_URL="${KUBECOST_URL:-http://localhost:9090/model}"   # kubernetes.cost_integration_url; never assume it exists (section 3)
 WINDOW="7d"                                                # analysis window; tune to your workloads
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+COST_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" cost_integration_url); COST_URL="${COST_URL%/}"   # kubernetes.cost_integration_url (optional)
+[ -n "$COST_URL" ] || { echo "COST-K8S-008 excluded: kubernetes.cost_integration_url not set"; exit 0; }   # never assume it exists (section 3)
 # Actual allocated spend per namespace over WINDOW (verbatim native $ — context, not a saving).
-curl -sG "$COST_URL/allocation" \
-  --data-urlencode "window=$WINDOW" --data-urlencode "aggregate=namespace" \
+if A=$(curl -fsSG --max-time 60 "$COST_URL/allocation" --data-urlencode "window=$WINDOW" --data-urlencode "aggregate=namespace"); then printf '%s' "$A" \
   | jq -r '.data[0] | to_entries[] | "\(.key)\ttotalCost=\(.value.totalCost)\tcpuEfficiency=\(.value.cpuEfficiency)"'
+else echo "COST-K8S-008 unknown: Kubecost allocation read failed"; fi
 # Request right-sizing recommendation WITH Kubecost's own projected saving — copy the savings field verbatim.
-curl -sG "$COST_URL/savings/requestSizingV2" \
-  --data-urlencode "window=$WINDOW" --data-urlencode "algorithmCPU=max" \
-  | jq -r '.Recommendations[]? | "\(.namespace)/\(.controllerKind)/\(.controllerName)\tmonthlySavings=\(.monthlySavings)"'
+if R=$(curl -fsSG --max-time 60 "$COST_URL/savings/requestSizingV2" --data-urlencode "window=$WINDOW" --data-urlencode "algorithmCPU=max"); then
+  printf '%s' "$R" | jq -r '.Recommendations[]? | "\(.namespace)/\(.controllerKind)/\(.controllerName)\tmonthlySavings=\(.monthlySavings)"'
+else echo "COST-K8S-008 unknown: Kubecost savings read failed"; fi
 ```
 
 **OpenCost** exposes allocation/efficiency but **no** savings recommendation — its `totalCost` is verbatim actual spend, usable as context, and efficiency is a ratio:
 
 ```bash
 set -eu
-COST_URL="${OPENCOST_URL:-http://localhost:9003}"   # kubernetes.cost_integration_url; never assume it exists (section 3)
 WINDOW="7d"                                          # analysis window; tune to your workloads
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+COST_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" cost_integration_url); COST_URL="${COST_URL%/}"   # kubernetes.cost_integration_url (optional)
+[ -n "$COST_URL" ] || { echo "COST-K8S-008 excluded: kubernetes.cost_integration_url not set"; exit 0; }   # never assume it exists (section 3)
 # OpenCost allocation API (default port 9003). totalCost is verbatim actual spend; cpuEfficiency is a ratio.
-curl -sG "$COST_URL/allocation/compute" \
-  --data-urlencode "window=$WINDOW" --data-urlencode "aggregate=namespace" \
+A=$(curl -fsSG --max-time 60 "$COST_URL/allocation/compute" --data-urlencode "window=$WINDOW" --data-urlencode "aggregate=namespace") || { echo "COST-K8S-008 unknown: OpenCost allocation read failed"; exit 0; }
+printf '%s' "$A" \
   | jq -r '.data[0] | to_entries[] | "\(.key)\ttotalCost=\(.value.totalCost)\tcpuEfficiency=\(.value.cpuCoreUsageAverage)/\(.value.cpuCoreRequestAverage)"'
 ```
 
@@ -418,11 +495,16 @@ It needs no third-party tool: the per-namespace spend comes from the cloud's own
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 WINDOW="7d"                        # the ratio window; must match the basis you report
 # Per-namespace CPU requested, from the cluster itself. Pair each line with that namespace's
 # net spend from COST-GCP-024 (same cluster label, same month) before ranking.
-kubectl --context "$KUBE_CONTEXT" get pods -A -o json \
+PODS=$(kubectl --context "$KUBE_CONTEXT" get pods -A -o json 2>/dev/null) || { echo "COST-K8S-009 unknown: pod read failed"; exit 0; }
+printf '%s' "$PODS" \
   | jq -r '[.items[] | select(.status.phase=="Running" or .status.phase=="Pending")
             | {ns: .metadata.namespace,
                cpu: ([.spec.containers[].resources.requests.cpu // "0"] | map(
@@ -449,9 +531,14 @@ customer must make — so report the trade-off, never just the cheaper option.
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 # Capacity type, machine family and zone per node, grouped into pools.
-kubectl --context "$KUBE_CONTEXT" get nodes -o json \
+N=$(kubectl --context "$KUBE_CONTEXT" get nodes -o json 2>/dev/null) || { echo "COST-K8S-010 unknown: node read failed"; exit 0; }
+printf '%s' "$N" \
   | jq -r '[.items[] | {
       pool: (.metadata.labels["cloud.google.com/gke-nodepool"] // .metadata.labels["eks.amazonaws.com/nodegroup"] // "unknown"),
       type: (.metadata.labels["node.kubernetes.io/instance-type"] // .metadata.labels["beta.kubernetes.io/instance-type"] // "unknown"),
@@ -498,10 +585,15 @@ it sums only figures that already carry a provider-native or indicative source.
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 # The join key is the backing volume handle: a Released PV names both the claim it belonged to
 # and the cloud disk still being billed.
-kubectl --context "$KUBE_CONTEXT" get pv -o json \
+PV=$(kubectl --context "$KUBE_CONTEXT" get pv -o json 2>/dev/null) || { echo "COST-K8S-011 unknown: PV read failed"; exit 0; }
+printf '%s' "$PV" \
   | jq -r '.items[]
       | select(.status.phase=="Released" or .status.phase=="Available")
       | {pv: .metadata.name,
@@ -539,7 +631,11 @@ finding: drop it and say the owner was live.
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 if NP=$(kubectl --context "$KUBE_CONTEXT" get nodepools.karpenter.sh -o json 2>/dev/null); then
   printf '%s' "$NP" | jq -c '[.items[]? | {nodepool: .metadata.name,
       policy: (.spec.disruption.consolidationPolicy // "not set"),
@@ -564,7 +660,11 @@ few nodes. Never call Karpenter the lever before that count.
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 K() { kubectl --context "$KUBE_CONTEXT" "$@"; }
 if P=$(K get pdb -A -o json 2>/dev/null); then
   printf '%s' "$P" | jq -c '{pdbs_allowing_no_disruption: [.items[]? | select((.status.disruptionsAllowed // 0) == 0 and (.status.expectedPods // 0) > 0) | "\(.metadata.namespace)/\(.metadata.name)"]}'
@@ -611,8 +711,12 @@ finding:
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
-COST_URL=""                        # kubernetes.cost_integration_url, if any
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
+COST_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" cost_integration_url); COST_URL="${COST_URL%/}"   # kubernetes.cost_integration_url (optional)
 if [ -n "$COST_URL" ]; then
   if R=$(curl -fsS --max-time 20 -w '\n%{content_type}' "$COST_URL/model/allocation?window=7d&aggregate=namespace" 2>/dev/null) && printf '%s' "$R" | tail -1 | grep -q json; then
     printf '%s' "$R" | sed '$d' | jq -c '[.data[0]? // {} | to_entries[] | {namespace: .key, cpu_efficiency: .value.cpuEfficiency, ram_efficiency: .value.ramEfficiency}]'
@@ -631,7 +735,11 @@ fi
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 NODES=$(kubectl --context "$KUBE_CONTEXT" get nodes -o json 2>/dev/null) || { echo "COST-K8S-015 unknown: node read failed"; exit 0; }
 printf '%s' "$NODES" | jq -c '[.items[] | {node: .metadata.name,
    capacity: (.metadata.labels["karpenter.sh/capacity-type"] // .metadata.labels["eks.amazonaws.com/capacityType"] // "unknown"),
@@ -648,7 +756,11 @@ with its owner; schedules are priced in COST-AWS-037.
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 PODS=$(kubectl --context "$KUBE_CONTEXT" get pods -A -o json 2>/dev/null) || { echo "COST-K8S-016 unknown: pod read failed"; exit 0; }
 printf '%s' "$PODS" | jq -r '[.items[].spec.containers[].image] | unique[]'
 ```
@@ -661,13 +773,18 @@ an arm64 build blocks moving that workload to Graviton nodes.
 
 ```bash
 set -eu
-KUBE_CONTEXT="my-cluster"          # kubernetes.context — passed on every kubectl call
-PROM_URL="http://localhost:9090"   # kubernetes metrics source (Prometheus)
-if Q=$(curl -fsSG --max-time 60 "$PROM_URL/api/v1/query" --data-urlencode 'query=topk(20, sum by (namespace, pod) (rate(container_network_transmit_bytes_total[1d])))') \
-   && printf '%s' "$Q" | jq -e '.status == "success"' >/dev/null 2>&1; then
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
+[ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
+PROM_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" prometheus_url); PROM_URL="${PROM_URL%/}"   # kubernetes.prometheus_url (optional)
+# promq QUERY: print the Prometheus answer, or return 1 when the URL is unset or the read failed.
+promq() { [ -n "$PROM_URL" ] || return 1; _q=$(curl -fsSG --max-time 60 "$PROM_URL/api/v1/query" --data-urlencode "query=$1") || return 1; printf '%s' "$_q" | jq -e '.status == "success"' >/dev/null 2>&1 || return 1; printf '%s' "$_q"; }
+if Q=$(promq 'topk(20, sum by (namespace, pod) (rate(container_network_transmit_bytes_total[1d])))'); then
   printf '%s' "$Q" | jq -c '[.data.result[]? | {namespace: .metric.namespace, pod: .metric.pod, tx_mb_per_s: ((.value[1] | tonumber) / 1048576 | . * 100 | round / 100)}]'
 else
-  echo "COST-K8S-017 unknown: Prometheus query failed; senders not known"
+  echo "COST-K8S-017 unknown: kubernetes.prometheus_url not set or the Prometheus query failed; senders not known"
 fi
 SVC=$(kubectl --context "$KUBE_CONTEXT" get svc -A -o json 2>/dev/null) || { echo "COST-K8S-017 unknown: service read failed"; exit 0; }
 printf '%s' "$SVC" | jq -c '{topology_aware: [.items[] | select(.metadata.annotations["service.kubernetes.io/topology-mode"] == "Auto" or .spec.trafficDistribution) | "\(.metadata.namespace)/\(.metadata.name)"]}'
@@ -706,7 +823,7 @@ Without such a runner, the workload checks are `not run` with that reason
 
 ## 14. Rendering the section
 
-Every finding here uses `area: cost-optimization`, `points_recoverable: 0`, and a plan-only remediation pointer (v1 never resizes a request, deletes a PV/PVC/Job, drains a node, or edits an HPA from a recommendation — those are setup-lane, confirm-then-verify actions).
+Every finding here uses `area: cost-optimization` and a plan-only remediation pointer (v1 never resizes a request, deletes a PV/PVC/Job, drains a node, or edits an HPA from a recommendation — those are setup-lane, confirm-then-verify actions).
 
 **Open the section with the savings-summary line**, per [report-template.md](../../../report-standard/report-template.md)'s cost/savings rule. Because Kubernetes core exposes no dollars, the summary is built **only** from COST-K8S-008 Kubecost `monthlySavings` figures when that integration is present, and otherwise states plainly that there is no provider-sourced dollar figure:
 
@@ -788,6 +905,6 @@ never in a non-production saving.
 **Coverage.** The Kubernetes area is `deep` only with an allocation source from
 1 or 2, windowed ratios from 3, node pools (COST-K8S-010) and the orphan chain
 (COST-K8S-011). Ratios without spend make it `partial`. Tracker comparison and
-the freeze apply unchanged ([cost-schema.md](../../../report-standard/cost-schema.md#tracker-comparison-tracker-comparisonjson-0260-and-later));
+the freeze apply unchanged ([cost-schema.md](../../../report-standard/cost-schema.md#tracker-comparison-tracker-comparisonjson-01260-and-later));
 match a tracker row by cluster, namespace and workload, never by workload name
 alone.

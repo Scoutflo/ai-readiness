@@ -37,7 +37,10 @@ benchmark is an auditable cost decision across these dimensions:
 - `./scoutflo-audits/cost/<YYYY-MM-DD>/findings.json` — or `cost/<target>/<YYYY-MM-DD>/` when `SCOUTFLO_TARGET` selects one of several configured targets — per the [cost schema](../../report-standard/cost-schema.md) (`scoutflo-cost/v1`), finding IDs `COST-<PROV>-NNN`.
 - `./scoutflo-audits/cost/<YYYY-MM-DD>/report.md` (same per-target nesting) — leads with the savings summary line, then per-provider ranked tables, then top-opportunity detail.
 - `target` in `findings.json` stays the literal string **`cost`**, even for a per-target run. `audit-all` skips the cost lane by `.target == "cost"`; setting it to the selected label would leak non-scored cost findings into the reliability roll-up. The target lives in the output path, not in that field.
-- One history line appended to `$(dirname "$OUT")/history.jsonl` — i.e. `cost/history.jsonl`, or `cost/<target>/history.jsonl` when a target is selected (date, opportunity counts, native monthly savings identified). **It nests with the findings on purpose:** a flat ledger replaces the line for the same date, so six targets audited today would leave one line and silently lose five targets' totals.
+- `savings-ledger.json` beside the dated runs (`$(dirname "$OUT")/savings-ledger.json`, or `SCOUTFLO_LEDGER_FILE` when set): every counted recommendation with what was promised, what was done, what a live read verified and what the bill shows since (`scoutflo-cost-ledger/v1`, see [savings-ledger.md](../../report-standard/savings-ledger.md) and [references/ledger.md](references/ledger.md)). Each run also writes `ledger-worklist.json`, `ledger-previous.json` and `sheets/ledger.csv` in its run folder.
+- `history.jsonl` beside the dated runs (`$(dirname "$OUT")/history.jsonl`, i.e. `cost/history.jsonl`, or `cost/<target>/history.jsonl` when a target is selected): one JSON line per run date, `{run_date, toolkit_version, opportunities_total, monthly_savings_identified_usd, realistic, observed_spend}` (`realistic` is `savings_build_up.realistic`, `observed_spend` is `observed_monthly_spend.amount`, each `null` when absent). A re-run on the same date replaces that date's line. **It nests with the findings on purpose:** a flat file across targets would let six targets audited today replace each other and keep one.
+- `changes.json` in the run folder (`scoutflo-cost-changes/v1`): this run against the latest earlier dated run folder beside it that holds a `findings.json`. Each finding is keyed by `id` plus its sorted `resource_ids` (or its sorted `affected` when it has none) and listed as `new`, `unchanged`, `regressed` (same key, larger realistic or native figure) or `resolved` (in the previous run, not in this one), with `counts`. With no earlier run, `first_run: true` and the lists are empty. Change of `affected` wording between runs reads as resolved plus new, which is why counted rows carry `resource_ids`.
+- `report.md` ends with two generated sections, **Since the last run** (the counts and every new, regressed and resolved key, or "First run for this target") and **Trend** (the last six `history.jsonl` lines). The Phase 4 block writes them after the `<!-- scoutflo:run-history -->` marker and rewrites them on every re-run; write the rest of the report above that marker and never edit below it.
 
 ## Doctor gate
 
@@ -60,7 +63,7 @@ CFG="${SCOUTFLO_CONFIG:-}"
 [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done
 [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 if [ ! -f "$CFG" ]; then
-  # Multi-environment setup: a customer running prod+nonprod often has no default
+  # Multi-environment setup: an estate with prod+nonprod often has no default
   # toolkit.yaml but named variants (toolkit-prod.yaml, toolkit-nonprod.yaml). List
   # them so the choice is directed, not a dead stall — but NEVER auto-pick an
   # environment (auditing the wrong one is worse than asking).
@@ -84,9 +87,13 @@ command -v jq >/dev/null || { echo "missing binary: jq"; exit 1; }
 RUN_DATE="$(date -u +%Y-%m-%d)"
 MATRIX="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/doctor/${RUN_DATE}/matrix.tsv"
 [ -f "$MATRIX" ] || { echo "no doctor matrix for today; run /scoutflo:doctor first"; exit 1; }
-# A provider participates only if it is reachable at all; its cost-permissions row
-# decides native-dollar vs presence-fact-only. Read the rows, never guess.
-awk -F'\t' '$2=="reachable" || $2=="cost-permissions" {print $1, $2, $5, $7}' "$MATRIX"
+# A provider participates only if it passed at least one live read today; its
+# cost-permissions row decides native-dollar vs presence-fact-only. Read the rows,
+# never guess. No passing provider means nothing can be read: stop, never "pass".
+REACHABLE=$(awk -F'\t' '$1!="integration" && $5=="pass" && $2!="configured" && $2!="env" && $2!="config" && $2!~/^binary-/ {print $1}' "$MATRIX" | sort -u)
+[ -n "$REACHABLE" ] || { echo "doctor gate: stop (no configured provider passed a live read in today's doctor matrix; fix the connection and re-run /scoutflo:doctor)"; exit 1; }
+printf 'reachable: %s\n' $REACHABLE
+awk -F'\t' '$2=="cost-permissions" {print $1, $2, $5, $7}' "$MATRIX"
 echo "doctor gate: pass (per-provider cost scope resolved from the matrix above)"
 ```
 
@@ -181,13 +188,15 @@ jq -e '(.objects | type == "array") and (.unknown | type == "array")' "$SIZE" >/
 jq -e --arg config "$CFG" --arg fingerprint "$(cksum < "$CFG")" --arg selected "${SCOUTFLO_TARGET:-}" '.config==$config and .config_fingerprint==$fingerprint and .selected_target==$selected' "$SIZE" >/dev/null || { echo "sizing config changed; recollect it"; exit 1; }
 TOTAL=$(jq '.objects | length' "$SIZE")
 UNKNOWN=$(jq '.unknown | length' "$SIZE")
-SMALL_MAX=100; MEDIUM_MAX=500; LARGE_MAX=2000  # examples; tune to your estate
+SMALL_MAX=100; MEDIUM_MAX=500; LARGE_MAX=2000  # tune-this: examples; tune to your estate
 PATH_SIZE=small
 [ "$TOTAL" -le "$SMALL_MAX" ] || PATH_SIZE=medium
 [ "$TOTAL" -le "$MEDIUM_MAX" ] || PATH_SIZE=large
 [ "$TOTAL" -le "$LARGE_MAX" ] || PATH_SIZE=xlarge
 [ "$UNKNOWN" -eq 0 ] || PATH_SIZE=large
 echo "estate: cost-bearing objects=${TOTAL} unknown-surfaces=${UNKNOWN} path=${PATH_SIZE}"
+# tune-this: 501 is MEDIUM_MAX + 1 (confirm above a medium estate); 1000 is the shared
+# helper's own pause threshold. Change both with MEDIUM_MAX.
 if [ "${TOTAL}" -ge 501 ] || [ "$UNKNOWN" -gt 0 ]; then
   jq -r '.unknown[] | "size unknown: \(.provider) / \(.surface): \(.reason)"' "$SIZE"
   # The shared pause helper returns immediately below 1000, so explicitly confirm
@@ -216,25 +225,25 @@ Read `~/.scoutflo/topology.json` `business_context` (environment, cost_sensitivi
 
 ### Read what is already recorded
 
-Before asking anything or scanning anything, read the local records for this
-customer: prior audit runs, decisions, the customer's tracker if one was shared,
+Before asking anything or scanning anything, read your local records for this
+estate: prior audit runs, decisions, your team's cost tracker if there is one,
 recorded business rules (log retention windows, data residency, who owns which
 bucket). In a field audit the commitment terms and a 180-day log retention rule
 were already in local files before the first round, and the first round still
 proposed changes those rules forbade. Cite each record you used in the scope
 section.
 
-Customer tags help find owners and environments, but treat them as claims. A
+Your resource tags help find owners and environments, but treat them as claims. A
 "POC" purpose tag on a live production database, or a `backup_configured=no`
 tag contradicted by fresh image copies, is a stale tag: report it as
 untrustworthy and never act on it.
 
 ### Ask for what the bill cannot tell you
 
-Before the deep reads, ask the customer four questions and record each answer, or
-"not provided", in the report's scope section:
+Before the deep reads, answer four questions (or get the answers from whoever owns
+the bill) and record each answer, or "not provided", in the report's scope section:
 
-1. **Their own cost tracker or savings plan.** Many teams already run one, with
+1. **Your own cost tracker or savings plan.** Many teams already run one, with
    owners, dates and items marked done. Read it as declared context: reuse its
    owners, decisions and dates, and do not re-report its work as new. Never copy
    its dollar figures as native savings. Check every item it marks done against
@@ -249,12 +258,12 @@ Before the deep reads, ask the customer four questions and record each answer, o
    [cost schema](../../report-standard/cost-schema.md)): match each tracker row to
    the counted finding on the same resource, read each one live (read-only), and
    label it `done`, `done-not-applied`, `open` or `keep`. A `done` you could not
-   read stays `verified: false`. An open item adds only what exceeds our row's
+   read stays `verified: false`. An open item adds only what exceeds the audit row's
    stretch, so the larger figure counts once; `check-tracker.sh` refuses anything
    else, including a combined range that was typed rather than computed.
-2. **Every account or project that bills them.** Audit the ones in scope and list
+2. **Every account or project that bills you.** Audit the ones in scope and list
    each other one with its billed spend as unassessed (COST-AWS-026 for AWS).
-   An account the customer did not mention is still spend; it is never silently
+   An account nobody mentioned is still spend; it is never silently
    out of scope.
 3. **Known changes ahead.** New workloads, approved increases, migrations still
    running both platforms. These feed the forward view in Phase 4. Record them as
@@ -264,8 +273,8 @@ Before the deep reads, ask the customer four questions and record each answer, o
    allowlists that pin today's NAT addresses, the data owner of each bucket,
    per-client rules such as "two stages per client". Every recommendation names
    the gate it waits on in its `gate` field, or null when none is recorded.
-   Also ask on day one for the two AWS advisors to be switched on (a customer
-   write, and about a day before results) and for the read package in
+   Also, on day one, have the two AWS advisors switched on (a write your
+   team makes, and about a day before results) and for the read package in
    [the AWS reference](references/aws-cost.md#20-the-read-package-one-sealed-request-on-day-one).
 
 - ❌ Audit one account, report savings against its bill, and learn later that other
@@ -278,7 +287,7 @@ items marked done were still live (an image rescan window, control-plane log
 types, two public IPs, two network interfaces). Check each one with a read and
 report "marked done, still present" with what you saw. Join a tracker to the bill
 by resource ID, never by resource Name: a Name reused across several instances
-repeats the same charges and inflated one customer workbook by about a quarter.
+repeats the same charges and inflated one workbook by about a quarter.
 
 ### The scope is a deliverable, approved before any report
 
@@ -302,7 +311,7 @@ Default areas, ranked at run time by their share of the bill:
 | 9 | Network and data transfer | [aws-cost-platform.md](references/aws-cost-platform.md) |
 | 10 | Small services | [aws-cost-platform.md](references/aws-cost-platform.md) |
 | 11 | Governance | [aws-cost-billing.md](references/aws-cost-billing.md) |
-| 12 | Our own platform's footprint | [aws-cost-billing.md](references/aws-cost-billing.md) |
+| 12 | The tooling footprint (vendor and platform agents) | [aws-cost-billing.md](references/aws-cost-billing.md) |
 | 13 | Business view: cost per product, client or unit | [unit-economics.md](references/unit-economics.md), [aws-cost-billing.md](references/aws-cost-billing.md) |
 
 Each row of `scope_coverage` carries the area, its share of the bill, a grade, the
@@ -311,7 +320,7 @@ evidence file, the clean results and what was promised but not done:
 - **deep** only when every promised sub-item has evidence. One missing sub-item
   makes it **partial**. In the field, eight of twelve areas were first graded done
   and only five were.
-- **none** says why (access, time, the customer's choice).
+- **none** says why (access, time, your choice).
 - **Clean results are listed.** "All 605 disks already gp3", "$5 a month outside
   the main region", "no engine in paid extended support". Silence must never
   mean "not checked".
@@ -330,7 +339,7 @@ is marked unverified until a provider page confirms it.
 Prices come from the provider's price list with a read date (AWS: `aws pricing
 get-products`, us-east-1 endpoint). Newer is not always cheaper: in one region
 an m8a cost 2.3 times the m6a it would have replaced. Price each move in the
-customer's region before recommending it.
+your region before recommending it.
 
 ### The run, phase by phase
 
@@ -343,7 +352,8 @@ moves the next, it does not get skipped.
 | 1 | Collect and approve scope | Every `unknown` line the blocks print (and the doctor's cost-permission row) is recorded as a gap in the coverage view, the scope ranked by bill share is approved (`scope_approved`) |
 | 2–3 | Deep areas | Each area researched when opened, graded deep, partial or none with evidence |
 | 4 | Draft | `report_status: draft`, every open decision listed with an owner and date |
-| 5 | Tracker check and freeze | The customer's own tracker checked live in `tracker-comparison.json` (`check-tracker.sh` passes), `asks.md` drafted, totals frozen (`revisions` first entry), `report_status: final` |
+| 5 | Tracker check and freeze | Your own tracker checked live in `tracker-comparison.json` (`check-tracker.sh` passes), `asks.md` drafted, totals frozen (`revisions` first entry), `report_status: final` |
+| Monthly | Re-run and the savings ledger | The ledger synced, every `ledger-worklist.json` item read live and recorded (`verified` only with the live text), each verified entry measured once a full month has passed ([references/ledger.md](references/ledger.md)), `check-ledger.sh` passes |
 
 After freeze, a total changes only with a new dated `revisions` entry; the
 validator fails a final report whose totals moved without one.
@@ -367,16 +377,44 @@ For each **configured and in-scope** provider, run its catalog. Each reference i
 For each opportunity, build a finding: the concrete resource(s) in `affected`; `estimated_monthly_savings_usd` **only** when the provider gave one (with `savings_source` naming the API); `utilization` backing rightsizing/idle calls; evidence = the real command + its trimmed output. A provider whose cost scope was missing is added to `providers_excluded` with the doctor's reason; its presence-fact checks still run if plain list permissions exist.
 
 **AWS, before the cost checks.**
-- **Read preflight.** For each AWS target, run
-  `SCOUTFLO_TARGET=<label> sh "${CLAUDE_PLUGIN_ROOT}/report-standard/cost-preflight.sh" --out "$OUT"`.
+- **Read preflight.** For each AWS target, run the block below with
+  `SCOUTFLO_TARGET=<label>` set. It resolves the run folder itself, the same way the
+  Phase 4 block does, so a fresh shell writes the CSV to the folder the report will use.
   It writes `sheets/read-preflight.csv`, which the workbook adds as its own sheet. Every
   row that is not PASS excludes the checks in its Blocks column with that result as the
   reason, and goes into `scope_coverage[].not_done` so it shows on the Coverage sheet too.
   Exit 3 means the identity failed: stop the AWS phase.
+
+```bash
+set -eu
+# Same run folder as Phase 4: per-target segment, and the bound run's report date when
+# a large-path run is active, otherwise today (UTC).
+COST_SEG="cost${SCOUTFLO_TARGET:+/${SCOUTFLO_TARGET}}"
+case "${SCOUTFLO_TARGET:-}" in .|..|*[!a-zA-Z0-9._-]*) echo "invalid cost target label"; exit 1;; esac
+BASE="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/${COST_SEG}"
+COST_DATE="$(date -u +%Y-%m-%d)"
+COST_RUN_ID="${COST_RUN_ID:-}"
+[ -n "$COST_RUN_ID" ] || { [ ! -f "$BASE/active-run" ] || COST_RUN_ID=$(cat "$BASE/active-run"); }
+if [ -n "$COST_RUN_ID" ]; then
+  case "$COST_RUN_ID" in *[!0-9TZ]*) echo "invalid cost run ID"; exit 1;; esac
+  [ -f "$BASE/runs/$COST_RUN_ID/report-date" ] || { echo "selected cost run has no report date; resume or restart it first"; exit 1; }
+  COST_DATE=$(cat "$BASE/runs/$COST_RUN_ID/report-date")
+fi
+OUT="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/${COST_SEG}/${COST_DATE}"
+mkdir -p "$OUT"
+PRE_RC=0
+sh "${CLAUDE_PLUGIN_ROOT}/report-standard/cost-preflight.sh" --out "$OUT" || PRE_RC=$?
+case "$PRE_RC" in
+  0) echo "read preflight written to $OUT/sheets/read-preflight.csv" ;;
+  3) echo "AWS identity check failed: stop the AWS phase for this target"; exit 3 ;;
+  *) echo "read preflight did not run (reason above); record the AWS cost reads as unknown"; exit "$PRE_RC" ;;
+esac
+```
+
 - **Detailed exports first.** Run COST-AWS-059 (aws-cost-billing.md §9). When a CUR 2.0
   or FOCUS export exists and is current, record it as the preferred source for
-  per-resource and amortised cost, give the customer its query, and import the result
-  into `sheets/`; Cost Explorer stays the source for everything else and is the
+  per-resource and amortised cost, run its query yourself outside the audit (Athena
+  writes its result to S3, so it is not an audit read), and import the result into `sheets/`; Cost Explorer stays the source for everything else and is the
   fallback when no export exists. COST-AWS-060 does the same for EKS split cost data.
 - **Dated facts.** Support-end dates, prices and eligibility come from the page itself
   at run time; [references/aws-cost-sources.md](references/aws-cost-sources.md) lists
@@ -434,7 +472,7 @@ Every priced row, measured or estimated, follows the same rules, and
 - **Decisions Pending**: every row whose saving waits on a decision is listed
   with the decision, who decides, the date and the saving it holds.
 - **Currency and annual figures** when finance asks: convert with the rate and
-  source stated (the customer's own rate if they use one), and label annual
+  source stated (your own rate if you use one), and label annual
   figures as 12 × monthly.
 - **Re-check live before final**, record the read time, then freeze the numbers.
   A later change to a frozen number carries a dated reason in the report.
@@ -443,7 +481,7 @@ Every priced row, measured or estimated, follows the same rules, and
 
 A savings list answers "what could we cut". Finance asks "when does the bill drop,
 by how much, and who has to decide". Add these to the report; each uses data the
-run already read or the customer declared, and none invents a figure:
+run already read or you declared, and none invents a figure:
 
 - **Billed cost beside each opportunity.** Show the resource's billed cost for the
   last full month only when the cost and usage report or the billing export
@@ -454,8 +492,8 @@ run already read or the customer declared, and none invents a figure:
   capacity covers the usage, removing it may not lower the bill until the
   commitment is resized or ends. Mark each affected opportunity "may be absorbed by
   a commitment", citing the coverage and utilization reads (COST-AWS-010…012), which
-  are account-level. Keep the total unsplit unless the provider or the customer
-  supplies the split, and give an end date only from the customer or a commitment
+  are account-level. Keep the total unsplit unless the provider or your team
+  supplies the split, and give an end date only from your team or a commitment
   inventory read; otherwise write `end date unknown`.
 - **Forward view.** Put the provider's own forecast (COST-AWS-027 for AWS) beside
   the declared changes from Phase 1, so the reader sees the expected bill as well
@@ -465,7 +503,7 @@ run already read or the customer declared, and none invents a figure:
   This is often the largest lever, and it belongs at the top, not in a "later" row.
 - **Decision ledger.** For every opportunity that waits on a decision, show the
   decision, who decides, the date it is needed by and the billed spend it holds.
-  Take owners and dates from the customer or their tracker; write "to name" when
+  Take owners and dates from your team or your tracker; write "to name" when
   none is given. A ledger moves people faster than an owner column.
 - **Cost increases already coming.** List approved or requested increases (a larger
   disk, a new environment) as their own negative rows, never netted inside a
@@ -476,9 +514,9 @@ run already read or the customer declared, and none invents a figure:
 - **Page 1 is for an executive**: the native total as the headline and,
   beside it, the labelled range from the build-up, the timing split, the
   target bill, the top actions with owners, the risks and the decisions pending.
-- **Credit the customer's own good choices** (NAT instances instead of gateways,
-  two zones, AMD families) in their own section, separate from our proposals.
-- **Name our own platform's cost honestly.** If Scoutflo or another vendor
+- **Credit the good choices already made** (NAT instances instead of gateways,
+  two zones, AMD families) in their own section, separate from the proposals.
+- **Name the tooling footprint's cost honestly.** If a vendor or platform team
   installed agents, Argo CD, Prometheus or a cluster, show what that footprint
   costs and an honest return figure. In the field, cross-zone traffic doubled the
   month the platform went live; the report says so with the fix.
@@ -535,6 +573,7 @@ if [ -n "$COST_RUN_ID" ]; then
   COST_DATE=$(cat "$COST_RUN_DIR/report-date")
 else
   [ -z "${COST_RUN_DIR:-}" ] || { echo "select the bound COST_RUN_ID instead of supplying an arbitrary directory"; exit 1; }
+  # tune-this: 500 must equal MEDIUM_MAX in the sizing checkpoint block.
   jq -e '(.objects|length)<=500 and (.unknown|length)==0' "$SIZE" >/dev/null || { echo "large or unknown scope requires a bound cost worklist before publication"; exit 1; }
 fi
 OUT="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/${COST_SEG}/${COST_DATE}"
@@ -546,9 +585,93 @@ grep -q '^# ' "$OUT/report.md" && echo "report.md present"
 # A failed gate below stops this block; never leave an earlier workbook beside new findings.
 rm -f "$OUT/cost-workbook.xlsx" "$OUT/cost-summary.pdf"
 sh "${CLAUDE_PLUGIN_ROOT}/report-standard/check-cost.sh" "$OUT/findings.json"
-# The customer's tracker comparison, when one was made, must tie out before it is shown.
+# Your tracker comparison, when one was made, must tie out before it is shown.
 if [ -f "$OUT/tracker-comparison.json" ]; then
   sh "${CLAUDE_PLUGIN_ROOT}/report-standard/check-tracker.sh" "$OUT"
+fi
+# >>> cost-run-history (tests/test-audit-cost-history.sh runs this function on its own)
+# Run history, what changed since the last run, and the trend. Fail-soft: a problem here
+# is printed and never fails the audit. Every step checks its own result, because errexit
+# does not apply inside a function called with ||.
+cost_run_history() {
+  _out="$1"; _dir=$(dirname "$_out"); _date=$(basename "$_out")
+  _hist="$_dir/history.jsonl"; _f="$_out/findings.json"
+  # (a) One line per run date: replace a same-date line, never duplicate it.
+  _line=$(jq -c --arg d "$_date" '{run_date:$d, toolkit_version:(.toolkit_version // null),
+      opportunities_total:(.summary.opportunities_total // null),
+      monthly_savings_identified_usd:(.summary.monthly_savings_identified_usd // null),
+      realistic:(.summary.savings_build_up.realistic // null),
+      observed_spend:(.summary.observed_monthly_spend.amount // null)}' "$_f") || return 1
+  { if [ -f "$_hist" ]; then jq -c --arg d "$_date" 'select((.run_date // .date) != $d)' "$_hist" || return 1; fi
+    printf '%s\n' "$_line"; } | jq -cs 'sort_by(.run_date // .date) | .[]' > "$_hist.tmp" || { rm -f "$_hist.tmp"; return 1; }
+  mv "$_hist.tmp" "$_hist" || return 1
+  # (b) The latest earlier dated run folder beside this one that holds a findings.json.
+  _prev=$(ls -1 "$_dir" 2>/dev/null | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' | awk -v d="$_date" '$0 < d' | sort \
+    | while IFS= read -r _p; do [ ! -f "$_dir/$_p/findings.json" ] || printf '%s\n' "$_p"; done | tail -n 1)
+  if [ -n "$_prev" ]; then _pf="$_dir/$_prev/findings.json"; else _pf=/dev/null; fi
+  # Key: id + sorted resource_ids when present, else id + sorted affected. Figure:
+  # savings_range.realistic, else the native figure. A larger figure on the same key is
+  # "regressed"; a key only in the previous run is "resolved".
+  jq -n --slurpfile cur "$_f" --rawfile prevraw "$_pf" --arg d "$_date" --arg p "$_prev" '
+    def k: .id + " | " + ((if ((.resource_ids | type) == "array" and (.resource_ids | length) > 0) then .resource_ids else (.affected // []) end) | map(tostring) | sort | join(", "));
+    def fig: (.savings_range.realistic // .estimated_monthly_savings_usd // 0);
+    ($cur[0].findings // []) as $c
+    | (if $p == "" then [] else (($prevraw | fromjson).findings // []) end) as $pr
+    | (reduce $pr[] as $x ({}; .[$x | k] = ($x | fig))) as $pm
+    | (reduce $c[] as $x ({}; .[$x | k] = true)) as $cm
+    | {schema:"scoutflo-cost-changes/v1", run_date:$d,
+       previous_run_date:(if $p == "" then null else $p end), first_run:($p == ""),
+       new:(if $p == "" then [] else [$c[] | k as $key | select($pm | has($key) | not) | {key:$key, id, figure:fig}] end),
+       unchanged:[$c[] | k as $key | select(($pm | has($key)) and fig <= $pm[$key]) | {key:$key, id, figure:fig}],
+       regressed:[$c[] | k as $key | select(($pm | has($key)) and fig > $pm[$key]) | {key:$key, id, previous:$pm[$key], figure:fig}],
+       resolved:[$pr[] | k as $key | select($cm | has($key) | not) | {key:$key, id, figure:fig}]}
+    | .counts = {new:(.new | length), unchanged:(.unchanged | length), regressed:(.regressed | length), resolved:(.resolved | length)}' \
+    > "$_out/changes.json.tmp" || { rm -f "$_out/changes.json.tmp"; return 1; }
+  mv "$_out/changes.json.tmp" "$_out/changes.json" || return 1
+  # (c) Rewrite the two generated sections at the end of report.md (idempotent on re-run).
+  [ -f "$_out/report.md" ] || return 0
+  awk '$0 == "<!-- scoutflo:run-history -->" {exit} {print}' "$_out/report.md" > "$_out/report.md.tmp" || return 1
+  # tune-this: the Trend table shows the last 6 runs (tail -n 6 below).
+  { printf '<!-- scoutflo:run-history -->\n## Since the last run\n\n'
+    jq -r 'if .first_run then "First run for this target: nothing to compare yet."
+      else "Compared with the run of \(.previous_run_date): \(.counts.new) new, \(.counts.unchanged) unchanged, \(.counts.regressed) regressed (larger figure), \(.counts.resolved) resolved (no longer found).\n"
+        + ([["new", .new], ["regressed", .regressed], ["resolved", .resolved]] | map(.[0] as $c | .[1][] | "- \($c): \(.key)" + (if .previous != null then " ($\(.previous) -> $\(.figure)/mo)" else "" end)) | join("\n"))
+      end' "$_out/changes.json"
+    printf '\n## Trend\n\n| Run date | Toolkit | Opportunities | Native $/mo | Realistic $/mo | Observed spend |\n| --- | --- | --- | --- | --- | --- |\n'
+    tail -n 6 "$_hist" | jq -r '"| \(.run_date // .date) | \(.toolkit_version // "unknown") | \(.opportunities_total // "unknown") | \(.monthly_savings_identified_usd // "unknown") | \(.realistic // "unknown") | \(.observed_spend // "unknown") |"'
+  } >> "$_out/report.md.tmp" || { rm -f "$_out/report.md.tmp"; return 1; }
+  mv "$_out/report.md.tmp" "$_out/report.md"
+}
+# <<< cost-run-history
+cost_run_history "$OUT" || echo "run history not updated (reason above); findings.json and report.md are complete"
+# Savings ledger (promised vs realised), beside the dated runs; see references/ledger.md.
+# A ledger problem never fails the audit, but a failed ledger check is printed and its sheet
+# is removed so the workbook never shows a ledger that did not pass.
+LEDGER="${SCOUTFLO_LEDGER_FILE:-$(dirname "$OUT")/savings-ledger.json}"
+case "${SCOUTFLO_LEDGER_FILE:-/}" in
+  /*) LEDGER_OK=yes ;;
+  *) LEDGER_OK=no; echo "ledger not updated: SCOUTFLO_LEDGER_FILE must be an absolute path" ;;
+esac
+if [ "$LEDGER_OK" = yes ] && command -v jq >/dev/null 2>&1; then
+  # Keep the ledger as it was before this run once per run folder, for check-ledger --previous.
+  [ ! -f "$LEDGER" ] || [ -f "$OUT/ledger-previous.json" ] || cp "$LEDGER" "$OUT/ledger-previous.json"
+  if sh "${CLAUDE_PLUGIN_ROOT}/report-standard/ledger-update.sh" sync "$OUT" "$LEDGER"; then
+    if [ -f "$OUT/ledger-previous.json" ]; then
+      LEDGER_CHECK=$(sh "${CLAUDE_PLUGIN_ROOT}/report-standard/check-ledger.sh" "$LEDGER" --previous "$OUT/ledger-previous.json" --findings "$OUT/findings.json" 2>&1) && LEDGER_RC=0 || LEDGER_RC=$?
+    else
+      LEDGER_CHECK=$(sh "${CLAUDE_PLUGIN_ROOT}/report-standard/check-ledger.sh" "$LEDGER" --findings "$OUT/findings.json" 2>&1) && LEDGER_RC=0 || LEDGER_RC=$?
+    fi
+    printf '%s\n' "$LEDGER_CHECK"
+    if [ "$LEDGER_RC" -ne 0 ]; then
+      rm -f "$OUT/sheets/ledger.csv"
+      echo "LEDGER CHECK FAILED (lines above): promised vs realised is not shown from this ledger until it is fixed"
+    fi
+  else
+    rm -f "$OUT/sheets/ledger.csv"
+    echo "ledger not updated (reason above); findings.json and report.md are complete"
+  fi
+elif [ "$LEDGER_OK" = yes ]; then
+  echo "ledger not updated: jq not found; findings.json and report.md are complete"
 fi
 # Finance workbook + one-page summary from findings.json and sheets/*.csv (see below).
 if command -v python3 >/dev/null 2>&1; then
@@ -577,6 +700,14 @@ tracker comparison, the workbook adds a "Tracker comparison" sheet and the page-
 summary adds the combined range, what is already done and what was marked done
 but not applied.
 
+**The savings ledger.** The Phase 4 block also syncs this run's counted rows into
+the ledger beside the dated runs and checks it. Then work `ledger-worklist.json`
+with read-only live reads, record what you saw with `ledger-update.sh event`, measure
+each verified entry with the blocks in [references/ledger.md](references/ledger.md),
+record it with `ledger-update.sh realise`, and run the Phase 4 block again so the
+sheet and the check include them. Your team's "done" is `applied`, never
+`verified`; the bill change is shown beside the realised total, never as it.
+
 **The asks.** Keep `asks.md` in the run folder, filled from
 [the asks templates](references/asks.md) as each need appears: the day-one
 questions in Phase 1, a reliability risk as soon as it is found, and at freeze the
@@ -585,17 +716,23 @@ commitment, the decisions and owners, and the review-call agenda. Fill every num
 `findings.json` and `tracker-comparison.json`. They are drafts: the operator sends
 them, never this skill.
 
-Append one line to `$(dirname "$OUT")/history.jsonl` (date, `opportunities_total`, `monthly_savings_identified_usd`), replacing any line for the same date **within that target's ledger**. Never a single flat `cost/history.jsonl` across targets: same-date replacement would keep only the last target audited and drop the rest without an error.
+**Run history and what changed.** After the gates pass, the Phase 4 block's
+`cost_run_history` writes this date's `history.jsonl` line, `changes.json` and the
+two generated report sections described under Outputs. A failure there is printed and
+leaves findings.json and report.md complete; it never fails the audit. Read
+`changes.json` before you write the completion message: a `resolved` key is a finding
+no longer seen, not proof the saving was made (the ledger decides that), and a
+`regressed` key is a larger figure on the same resource.
 
 ## Phase 5: Run-completion message
 
-Close with: the savings headline (`Potential savings ~$X/mo (~$Y/yr) across N priced + M presence-fact opportunities`), the single biggest lever, the **absolute** report path, the workbook and one-page summary paths (or why they were not written), and the OS open command. Then the leak-safe Slack brief if configured (titles + totals only, never a resource id or dollar-bearing evidence line). If the whole run was gated out, there is no completion message — the gate's guidance stands.
+Close with: the savings headline (`Potential savings ~$X/mo (~$Y/yr) across N priced + M presence-fact opportunities`), the single biggest lever, promised vs realised from the ledger when it has entries from an earlier run (promised realistic for the open entries, realised to date by confidence, how many are applied but not yet verified, and the bill change named as the bill change, never as the savings; or why the ledger was not updated), the **absolute** report path, the workbook and one-page summary paths (or why they were not written), and the OS open command. Then the leak-safe Slack brief if configured (titles + totals only, never a resource id or dollar-bearing evidence line). If the whole run was gated out, there is no completion message — the gate's guidance stands.
 
 ## Metadata Load (v0.1.68+)
 
 When the business-context SSOT projection `~/.scoutflo/business_context.json` names `critical_dependencies` and `cost_sensitivity`, use them to order the report: on `cost_sensitivity: high`, lead with the highest annual-savings opportunities; mark opportunities on critical-dependency resources so a reader sees the reliability trade-off before acting. Metadata never changes a dollar figure or invents one.
 
-The same projection also carries **`unit_metrics`** — the customer's declared unit of delivered
+The same projection also carries **`unit_metrics`** — your declared unit of delivered
 value and the query that measures it. When present, run [references/unit-economics.md](references/unit-economics.md)
 **after every provider lane** and render its block **above** the ranked savings, because cost per
 unit frames every number below it: a bill up 12% against volume up 20% is efficiency *improving*,
@@ -603,29 +740,29 @@ and reporting the 12% alone mislabels a win as a problem. A unit of value is a p
 is **declared, never inferred** — with none declared, emit `COST-UNIT-004`, report per-namespace and
 per-project spend instead, and ask the one question that enables it next run.
 
-The projection also carries **`resource_intent`** — the customer's declared reason a resource is
+The projection also carries **`resource_intent`** — your declared reason a resource is
 *meant* to look idle (`standby`, `dr`, `backup`, `pre-scaled`, `accepted-tradeoff`). A warm standby
 sized for failover is indistinguishable from gross over-provisioning by every signal this skill can
 read: low CPU, low request rate, large instance. Intent is the only thing that separates them, and
 it is **declared, never inferred** — a name containing `standby`, a tag asserting it, a low request
 rate, or a plausible architectural guess are each worth *mentioning* and none is a licence to
 downgrade. With no declaration the opportunity stands, because wrongly reporting an intentional
-standby costs one correction while wrongly silencing a forgotten resource costs the customer money
+standby costs one correction while wrongly silencing a forgotten resource costs you money
 every month.
 
 When a declaration **does** match, **annotate and downgrade — never disappear the row**:
 
-- Keep the resource, its utilisation, and its spend visible; quote the customer's own `why` beside
+- Keep the resource, its utilisation, and its spend visible; quote your own `why` beside
   it ("754 cores at 3% CPU — declared warm standby for the primary region").
 - Drop any `estimated_monthly_savings_usd` and `indicative_monthly_usd` to `null` and remove it from
   the ranked savings total — a declared standby is not a saving, so counting it would inflate the
-  headline with money the customer has already decided to spend.
+  headline with money you have already decided to spend.
 - Say so in the summary's context tables, not as a finding. A declared-intent resource is reported
   for *awareness*, exactly like an `assessable:false` one.
 - A standby that has drifted well past the capacity its stated purpose needs is still worth saying
   out loud, as an observation with no dollar figure: the declaration silences the verdict, not the
   fact.
-- When `review_by` has passed, ask the customer to re-confirm rather than staying silent forever —
+- When `review_by` has passed, ask the owner to re-confirm rather than staying silent forever —
   an intent declared two years ago is a fact about a plan that may no longer exist.
 
 For the scored own-block audits the same declaration feeds the `not-in-scope` /
@@ -646,7 +783,8 @@ Every finding is report-only (cost changes are out of scope for automation here 
 | Re-aggregating prior findings instead of querying live (the old cost-analysis bug) | Phase 2 queries each provider's live cost surface; prior findings are cross-reference only (Phase 3) |
 | Inventing a dollar figure from price-table math | `estimated_monthly_savings_usd` is copied verbatim from a provider API or is `null`; `check-cost.sh` fails a total that doesn't sum only native figures |
 | Generic "the account has waste" with no resource | Every finding names the concrete resource in `affected`; `check-cost.sh` rejects an empty `affected` |
-| Unbounded grind over a huge estate with no scoping question | Estate sizing pauses on large/xlarge and offers scope choices via cli-interactive + checkpoint, saved to topology.json |
+| Unbounded grind over a huge estate with no scoping question | Estate sizing pauses at 501+ known objects or any unknown surface (`cli_pause_before_audit` from 1000, `cli_confirm_proceed` below it); the approved providers/regions/classes go in the large-run scope file and a durable worklist. No shared topology file is changed |
+| Each run reported on its own, so a reader cannot see what changed | `history.jsonl` keeps one line per run date and `changes.json` lists new, unchanged, regressed and resolved findings; report.md renders both |
 | GCP recommender missed in most zones | The GCP reference loops every active zone/region (the per-location gotcha); judging from one location is a false pass |
 | A missing cost scope silently zeroing a provider | The provider is recorded in `providers_excluded` with the doctor's reason; presence-fact checks still run where list permissions exist |
 | Totals that do not tie to the rows, or drift between versions | `savings_build_up` is summed from counted rows and checked by `check-cost.sh`; numbers are frozen with dated reasons for later changes |
@@ -654,11 +792,25 @@ Every finding is report-only (cost changes are out of scope for automation here 
 | A first pass presented as the report | `report_status` stays `draft` until the user approves the scope table |
 | Generous coverage grades, silence read as "checked" | `deep` needs evidence for every sub-item; clean results are listed |
 | Tracker "done" items copied without checking | Each done item gets a live read; "marked done, still present" is its own line |
+| Counting "done" from the owner or tracker as saved | "Done" is an `applied` event; only a live read makes it `verified`, and only a verified entry can be realised ([references/ledger.md](references/ledger.md)) |
+| Showing the bill drop as the savings delivered | The ledger view puts the bill change and the realised total side by side; a usage-type figure is `attributed`, never `measured` |
+| A later run rewriting what was promised | `promised` is frozen; a new range is a `revised` event; `check-ledger.sh --previous` fails a changed promise or a removed event |
+| A failed Cost Explorer read recorded as no saving | The usage-type block prints `unknown` and nothing is realised that run |
+| Ledger kept in a CI runner's temporary workspace | Scheduled runs set `SCOUTFLO_LEDGER_FILE` to storage you chose (`/scoutflo:schedule-audits`) |
 | Running check-report.sh on this report | This is a ranked-savings report (no 0–100 score); it is validated by check-cost.sh, not check-report.sh |
 
-## Maturity note (v0.1.79)
+## Maturity note (v0.1.262)
 
-The **AWS** cost phase is proven live end to end: a real run against a live account produced a validated `scoutflo-cost/v1` `findings.json` + ranked `report.md` (unattached EBS with per-volume ages, 117 no-lifecycle S3 buckets, 0% RI/SP commitment coverage from Cost Explorer, gp2→gp3 candidates) and correctly reported **zero native-dollar figures** because Compute Optimizer was not enrolled — the honest presence-fact path, no invented number. The **GCP** phase is authored and wired but its live proof is pending a credential-identity check (the run must confirm the intended principal before reading). The **Azure** phase is authored and wired, and its cost READ PATHS were confirmed live (Cost Management Query REST `2023-11-01` responded — throttled 429, endpoint+version valid — and Resource Graph `2022-10-01` returned records), but a full ranked-savings `findings.json` run against a real Azure estate is **not yet proven end to end**. **Kubernetes, Datadog, and DigitalOcean** are authored to the same contract and reference depth but **not yet proven live end to end** — built one at a time with proof, per the toolkit's build-with-evidence rule. Every phase carries no invented number by construction, so all are safe to run; treat GCP/K8s/DD/DO output as authored-not-yet-live-verified until this note is updated.
+Proven live: **AWS** end to end since v0.1.79 (presence facts with no invented figure when
+Compute Optimizer was not enrolled); **Azure** and **Kubernetes** end to end since v0.1.165;
+**GCP** with real projects and GKE clusters in v0.1.228. **Datadog** and **DigitalOcean**
+read paths were checked live in v0.1.165; a full ranked run on each is still owed.
+**SigNoz** and **New Relic** lanes are authored to the same contract and not yet proven live.
+The field method (ranges, labels, freeze, tracker comparison, read preflight, detailed
+exports), the savings ledger, and the run history (`history.jsonl`, `changes.json`) are
+tested on synthetic fixtures; their first full live run is still owed. Every lane carries
+no invented number by construction, so each is safe to run; treat a lane not listed as
+proven as authored, not yet live-verified.
 
 ---
 

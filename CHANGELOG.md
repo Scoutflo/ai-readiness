@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.1.262
+
+`audit-cost` keeps a savings ledger, and fixes what running it against real accounts and
+the maintainer review found:
+
+- **Savings ledger.** `report-standard/ledger-update.sh` syncs each run's counted rows into
+  `savings-ledger.json` (`scoutflo-cost-ledger/v1`, beside the dated runs or at
+  `SCOUTFLO_LEDGER_FILE`), lists entries that need a live read in `ledger-worklist.json`,
+  and adds a promised-against-realised sheet (`sheets/ledger.csv`). A verified item is
+  measured from an imported per-resource export or a billed Cost Explorer usage-type delta
+  (about $0.02 per item); `check-ledger.sh` refuses a ledger that lost an event, changed a
+  promise, or shows a realised saving with no live read. `/scoutflo:schedule-audits` adds a
+  monthly cost job that keeps the ledger where you choose.
+- **Schema.** Findings carry `resource_ids[]`, the provider's own IDs (the ledger's key).
+  Optional for older reports, which still validate; required on counted rows from 0.1.262.
+  check-cost now also refuses a savings figure larger than the billed spend of the audited
+  scope.
+- **Run history.** `history.jsonl` gets one line per run date, `changes.json` lists each
+  finding as new, unchanged, regressed or resolved against the previous run, and report.md
+  ends with "Since the last run" and a six-run trend.
+- **Found on real accounts.** The read preflight's legacy CUR probe always errored (page size
+  below the CLI minimum); Cost Optimization Hub recommendations showed DENIED on an account
+  that is only not enrolled; COST-GCP-043 crashed on a missing billing dataset; COST-GCP-042
+  and COST-AWS-036 printed nothing on an empty result. All fixed.
+- **No silent BigQuery cost.** GCP billing-export queries dry-run first and run only with
+  `SCOUTFLO_GCP_BQ_ACCEPT_COST=1` under a `--maximum_bytes_billed` cap; otherwise the query is
+  shown as a step for you to run, with its size, and its figures are unknown. An AWS export
+  whose definition cannot be parsed is reported unknown instead of "no export".
+- **Review fixes.** Placeholder targets (`my-cluster`, `localhost:9090`, a fixed Datadog site,
+  a sample load balancer, a sample registry) now come from your config or a read, or the
+  check stops and names the key to set. Denied Azure Advisor and DigitalOcean reads say
+  unknown instead of looking empty. The New Relic and SigNoz blocks run in a fresh shell,
+  SigNoz COST-SIG-002 is a real query, Datadog blocks are POSIX and check their keys, broken
+  links are fixed, and the docs speak to you. The doctor gate stops when no provider passed a
+  live read, and the read preflight works in a fresh shell.
+- **doctor `--cost-preflight`.** Self-service hints, adjustable AWS timeouts
+  (`AWS_CONNECT_TIMEOUT`, `AWS_READ_TIMEOUT`), a `cloudwatch:GetMetricData` probe, and a reason
+  on the row when the preflight cannot run. Doctor's docs now say the preflight is opt-in and
+  billed.
+- **Docs.** `aws.role_env` was described as a role the skills assume; they never did. The
+  docs now say to point `aws.profile` at a profile that assumes the role.
+
 ## 0.1.261
 
 `audit-cost` finishes the field-method upgrade in one release:
