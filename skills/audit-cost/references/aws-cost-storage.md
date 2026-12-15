@@ -167,7 +167,8 @@ if V=$(rd COST-AWS-043 aws_cli ec2 describe-volumes); then
        types: ($v | group_by(.VolumeType) | map({(.[0].VolumeType): length}) | add // {}),
        gp3_above_baseline: [$v[] | select(.VolumeType == "gp3" and (((.Iops // 3000) > 3000) or ((.Throughput // 125) > 125)))
          | {id: .VolumeId, size_gib: .Size, iops: .Iops, throughput: .Throughput}],
-       provisioned_iops: [$v[] | select(.VolumeType == "io1" or .VolumeType == "io2") | {id: .VolumeId, type: .VolumeType, size_gib: .Size, iops: .Iops}]}'
+       provisioned_iops: [$v[] | select(.VolumeType == "io1" or .VolumeType == "io2" or .VolumeType == "io2a") | {id: .VolumeId, type: .VolumeType, size_gib: .Size, iops: .Iops}],
+       adaptive: [$v[] | select(.VolumeType == "gp3a" or .VolumeType == "io2a") | {id: .VolumeId, type: .VolumeType, size_gib: .Size, iops: .Iops}]}'
 fi
 ```
 
@@ -175,8 +176,10 @@ fi
 above is paid separately. Check the volume's `VolumeReadOps`, `VolumeWriteOps`
 and throughput over 14 days before proposing a cut. io1/io2 volumes are often
 cheaper as gp3 when their measured IOPS fit. A volume type that bills on stored
-data rather than size bills speed separately, so it rarely wins: price each disk
-before proposing it (in the field 8 of 287 disks won). If every volume is gp3 at
+data rather than size (`gp3a`, `io2a`, the adaptive volumes) bills speed separately,
+so it rarely wins: price each disk before proposing it (in the field 8 of 287 disks
+won). AWS's own rule of thumb is row S1.2 of [aws-cost-sources.md](aws-cost-sources.md);
+COST-AWS-042's fullness data says which disks are mostly empty. If every volume is gp3 at
 baseline, write that as a clean result.
 
 ## 5. Snapshots, images and backups (COST-AWS-044)

@@ -355,9 +355,9 @@ For each **configured and in-scope** provider, run its catalog. Each reference i
 | Provider | Reference | ID prefix |
 | --- | --- | --- |
 | AWS | [references/aws-cost.md](references/aws-cost.md) | `COST-AWS-NNN` |
-| GCP | [references/gcp-cost.md](references/gcp-cost.md) | `COST-GCP-NNN` |
-| Azure | [references/azure-cost.md](references/azure-cost.md) | `COST-AZ-NNN` |
-| Kubernetes | [references/kubernetes-cost.md](references/kubernetes-cost.md) | `COST-K8S-NNN` |
+| GCP | [references/gcp-cost.md](references/gcp-cost.md); field method on GCP (commitments, tie-out, coverage, exports): §14 | `COST-GCP-NNN` |
+| Azure | [references/azure-cost.md](references/azure-cost.md); field method on Azure (reservations and savings plans, tie-out, coverage, exports including FOCUS): §14 | `COST-AZ-NNN` |
+| Kubernetes | [references/kubernetes-cost.md](references/kubernetes-cost.md); field method on Kubernetes (allocation source order, ranges, who decides): "Field method on Kubernetes" | `COST-K8S-NNN` |
 | Datadog | [references/datadog-cost.md](references/datadog-cost.md) | `COST-DD-NNN` |
 | DigitalOcean | [references/digitalocean-cost.md](references/digitalocean-cost.md) | `COST-DO-NNN` |
 | SigNoz | [references/signoz-cost.md](references/signoz-cost.md) | `COST-SIG-NNN` |
@@ -365,6 +365,22 @@ For each **configured and in-scope** provider, run its catalog. Each reference i
 | **(all providers)** | [references/unit-economics.md](references/unit-economics.md) — **run last**, after every provider lane, because it divides their spend by a business volume | `COST-UNIT-NNN` |
 
 For each opportunity, build a finding: the concrete resource(s) in `affected`; `estimated_monthly_savings_usd` **only** when the provider gave one (with `savings_source` naming the API); `utilization` backing rightsizing/idle calls; evidence = the real command + its trimmed output. A provider whose cost scope was missing is added to `providers_excluded` with the doctor's reason; its presence-fact checks still run if plain list permissions exist.
+
+**AWS, before the cost checks.**
+- **Read preflight.** For each AWS target, run
+  `SCOUTFLO_TARGET=<label> sh "${CLAUDE_PLUGIN_ROOT}/report-standard/cost-preflight.sh" --out "$OUT"`.
+  It writes `sheets/read-preflight.csv`, which the workbook adds as its own sheet. Every
+  row that is not PASS excludes the checks in its Blocks column with that result as the
+  reason, and goes into `scope_coverage[].not_done` so it shows on the Coverage sheet too.
+  Exit 3 means the identity failed: stop the AWS phase.
+- **Detailed exports first.** Run COST-AWS-059 (aws-cost-billing.md §9). When a CUR 2.0
+  or FOCUS export exists and is current, record it as the preferred source for
+  per-resource and amortised cost, give the customer its query, and import the result
+  into `sheets/`; Cost Explorer stays the source for everything else and is the
+  fallback when no export exists. COST-AWS-060 does the same for EKS split cost data.
+- **Dated facts.** Support-end dates, prices and eligibility come from the page itself
+  at run time; [references/aws-cost-sources.md](references/aws-cost-sources.md) lists
+  each page and what it said on the last research date.
 
 ## Phase 3: Cross-reference and de-duplicate
 

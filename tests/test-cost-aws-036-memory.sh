@@ -1,0 +1,45 @@
+#!/bin/sh
+# COST-AWS-036 on a stub AWS: the CloudWatch agent publishes memory with extra dimensions
+# (InstanceId + ImageId + InstanceType). A query by InstanceId alone finds no data, so the
+# check must list the series first. Without that it reports measured memory as unmeasured
+# and cannot stop an advisor pick that would starve the host.
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
+fail() { echo "FAIL: $1"; exit 1; }
+mkdir -p "$W/bin" "$W/home"
+awk '/^## 3\. Memory-aware rightsizing/{s=1} s && /^```bash$/{b=1; next} b && /^```$/{exit} b{print}' \
+  "$ROOT/skills/audit-cost/references/aws-cost-compute.md" > "$W/block.sh"
+grep -q "list-metrics" "$W/block.sh" || fail "block does not list the memory series"
+cat > "$W/bin/aws" <<'STUB'
+#!/bin/sh
+printf 'aws %s\n' "$*" >> "$LOG"
+case " $* " in
+  *' sts get-caller-identity '*) echo '{"Account":"SENTINEL-ACCOUNT","Arn":"test-principal"}' ;;
+  *' get-ec2-instance-recommendations '*)
+    echo '{"instanceRecommendations":[{"instanceArn":"arn:aws:ec2:r:a:instance/i-synthetic-1","currentInstanceType":"big.type","finding":"OVER_PROVISIONED","utilizationMetrics":[{"name":"CPU"}],"recommendationOptions":[{"instanceType":"small.type"}]}]}' ;;
+  *' describe-instance-types '*)
+    echo '{"InstanceTypes":[{"InstanceType":"big.type","MemoryInfo":{"SizeInMiB":65536}},{"InstanceType":"small.type","MemoryInfo":{"SizeInMiB":16384}}]}' ;;
+  *' list-metrics '*)
+    echo '{"Metrics":[{"Dimensions":[{"Name":"InstanceId","Value":"i-synthetic-1"},{"Name":"ImageId","Value":"ami-synthetic"},{"Name":"InstanceType","Value":"big.type"}]}]}' ;;
+  *' get-metric-statistics '*)
+    # Data only for the full dimension set, as the agent publishes it.
+    case " $* " in *'Name=ImageId,Value=ami-synthetic'*'Name=InstanceType,Value=big.type'*) echo '{"Datapoints":[{"Maximum":40},{"Maximum":50}]}' ;;
+      *) echo '{"Datapoints":[]}' ;; esac ;;
+  *) echo '{}' ;;
+esac
+STUB
+chmod +x "$W/bin/aws"
+printf 'aws:\n  profile: SENTINEL-PROFILE\n  region: REGION-ONE\n' > "$W/cfg.yaml"
+run() { (cd "$W" && LOG="$W/log" HOME="$W/home" PATH="$W/bin:$PATH" CLAUDE_PLUGIN_ROOT="$ROOT" SCOUTFLO_CONFIG="$W/cfg.yaml" sh "$W/block.sh" 2>&1); }
+OUT=$(run) || fail "block failed: $OUT"
+# Peak 50% of 64 GiB = 32 GiB; the 16 GiB target must be refused.
+printf '%s\n' "$OUT" | grep -q "i-synthetic-1 big.type -> small.type: DO NOT APPLY; peak memory 32 GiB, target has 16 GiB" \
+  || fail "measured memory not found or not applied: $OUT"
+printf '%s\n' "$OUT" | grep -q "memory not measured" && fail "reported unmeasured although the agent publishes it"
+grep 'get-metric-statistics' "$W/log" | grep -q -- '--profile SENTINEL-PROFILE --region REGION-ONE' || fail "memory read without explicit profile and region"
+# With no series at all, the check says what it cannot see rather than passing.
+sed -i.bak 's/"Metrics":\[{.*}\]}/"Metrics":[]}/' "$W/bin/aws"
+OUT=$(run) || fail "block failed with no series: $OUT"
+printf '%s\n' "$OUT" | grep -q "memory not measured" || fail "no series did not report unmeasured: $OUT"
+echo "PASS: COST-AWS-036 reads memory under every dimension set the agent publishes"

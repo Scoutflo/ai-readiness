@@ -103,6 +103,10 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
+**0.1.261** checks the cost audit's AWS access once up front (a PASS/DENIED matrix in the
+workbook), prefers your CUR 2.0 or FOCUS export when you have one, brings the same deep
+method to GCP, Azure and Kubernetes, and designs the promised-against-realised ledger.
+
 **0.1.260** compares your own cost tracker with the audit (done, marked done
 but not applied, open, keep, each checked live), gives one combined range that
 never counts a saving twice, and drafts the follow-up messages for you to send.

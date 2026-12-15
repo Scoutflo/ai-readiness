@@ -27,7 +27,7 @@ COST-AWS-036…041. Every block is read-only and says `unknown` when a read fail
 
 | ID | Signal | Read (all read-only) | IAM actions | Figure |
 | --- | --- | --- | --- | --- |
-| COST-AWS-036 | Advisor rightsizing checked against measured memory; unsafe picks marked "do not apply" | `compute-optimizer get-ec2-instance-recommendations`, `cloudwatch get-metric-statistics` (`CWAgent` `mem_used_percent`), `ec2 describe-instance-types` | `compute-optimizer:GetEC2InstanceRecommendations`, `cloudwatch:GetMetricStatistics`, `ec2:DescribeInstanceTypes` | The advisor figure stays provider-quoted on safe picks; an unsafe pick carries no saving |
+| COST-AWS-036 | Advisor rightsizing checked against measured memory; unsafe picks marked "do not apply" | `compute-optimizer get-ec2-instance-recommendations`, `cloudwatch list-metrics` and `get-metric-statistics` (`CWAgent` `mem_used_percent`, every dimension set), `ec2 describe-instance-types` | `compute-optimizer:GetEC2InstanceRecommendations`, `cloudwatch:ListMetrics`, `cloudwatch:GetMetricStatistics`, `ec2:DescribeInstanceTypes` | The advisor figure stays provider-quoted on safe picks; an unsafe pick carries no saving |
 | COST-AWS-037 | Non-production servers running all day and night, infrastructure hosts excluded | `ec2 describe-instances`, `cloudwatch get-metric-statistics` (`CPUUtilization`) | `ec2:DescribeInstances`, `cloudwatch:GetMetricStatistics` | Estimated (scheduled hours × price list) |
 | COST-AWS-038 | Burstable servers paying for surplus CPU credits | `cloudwatch get-metric-statistics` (`CPUSurplusCreditsCharged`), `ec2 describe-instance-credit-specifications` | `cloudwatch:GetMetricStatistics`, `ec2:DescribeInstanceCreditSpecifications` | Measured (charged credits) |
 | COST-AWS-039 | Family moves priced in the customer's region (extends COST-AWS-023) | `pricing get-products` | `pricing:GetProducts` | Estimated, with the read date |
@@ -95,10 +95,25 @@ if R=$(rd COST-AWS-036 aws_cli compute-optimizer get-ec2-instance-recommendation
       cur_mib=$(printf '%s' "$T" | jq --arg t "$cur" '[.InstanceTypes[]? | select(.InstanceType == $t) | .MemoryInfo.SizeInMiB][0] // 0')
       rec_mib=$(printf '%s' "$T" | jq --arg t "$rec" '[.InstanceTypes[]? | select(.InstanceType == $t) | .MemoryInfo.SizeInMiB][0] // 0')
     else continue; fi
-    if M=$(rd COST-AWS-036 aws_cli cloudwatch get-metric-statistics --namespace CWAgent --metric-name mem_used_percent \
-         --dimensions "Name=InstanceId,Value=$id" --start-time "$START" --end-time "$END" --period 3600 --statistics Maximum); then
-      peak=$(printf '%s' "$M" | jq '[.Datapoints[]?.Maximum] | max // empty')
-    else peak=""; fi
+    # The agent publishes memory with whatever dimensions its config appends (InstanceId plus
+    # ImageId, InstanceType, AutoScalingGroupName ...). A query must name the exact set, so list
+    # the series that carry this instance first and take the peak over all of them.
+    peak=""
+    if L=$(rd COST-AWS-036 aws_cli cloudwatch list-metrics --namespace CWAgent --metric-name mem_used_percent \
+         --dimensions "Name=InstanceId,Value=$id"); then
+      printf '%s' "$L" | jq -r '.Metrics[]? | [.Dimensions[]? | "Name=\(.Name),Value=\(.Value)"] | @tsv' > "${TMPDIR:-/tmp}/cost036.$$"
+      while IFS= read -r dims; do
+        [ -n "$dims" ] || continue
+        # shellcheck disable=SC2086 — one argument per dimension; values never contain tabs
+        set -f; IFS="$(printf '\t')"; set -- $dims; unset IFS; set +f
+        if M=$(rd COST-AWS-036 aws_cli cloudwatch get-metric-statistics --namespace CWAgent --metric-name mem_used_percent \
+             --dimensions "$@" --start-time "$START" --end-time "$END" --period 3600 --statistics Maximum); then
+          p=$(printf '%s' "$M" | jq '[.Datapoints[]?.Maximum] | max // empty')
+          if [ -n "$p" ] && { [ -z "$peak" ] || [ "$(jq -n --argjson a "$p" --argjson b "$peak" '$a > $b')" = true ]; }; then peak=$p; fi
+        fi
+      done < "${TMPDIR:-/tmp}/cost036.$$"
+      rm -f "${TMPDIR:-/tmp}/cost036.$$"
+    fi
     if [ -z "$peak" ]; then
       echo "COST-AWS-036 $id $cur -> $rec: memory not measured (advisor saw memory: $seen); do not apply until memory is measured"
     else
@@ -110,6 +125,13 @@ if R=$(rd COST-AWS-036 aws_cli compute-optimizer get-ec2-instance-recommendation
   done
 fi
 ```
+
+The agent appends dimensions from its own config (`append_dimensions`,
+`aggregation_dimensions`), so a query by `InstanceId` alone finds nothing when the
+series also carries `ImageId` or `InstanceType`. The block lists the series for the
+instance with `list-metrics` and reads each one, so memory that is measured is
+never reported as unmeasured. Windows hosts publish `Memory % Committed Bytes In Use`
+instead; read that metric name for them.
 
 Where Prometheus scrapes `node_exporter` instead of the CloudWatch agent, the
 same peak is
