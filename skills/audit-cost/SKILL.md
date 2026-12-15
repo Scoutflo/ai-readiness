@@ -244,7 +244,14 @@ Before the deep reads, ask the customer four questions and record each answer, o
    it prints each sheet's rows under loose headers (resource or ID, action,
    $/month, date, status), lists sheets with no resource column as context, and
    reads saved cell values only, never formulas. Ask for `.xlsx` or `.csv` if they
-   send another format, and quote any warning it prints.
+   send another format, and quote any warning it prints. Then compare it with
+   the findings in `tracker-comparison.json` (see "Tracker comparison" in the
+   [cost schema](../../report-standard/cost-schema.md)): match each tracker row to
+   the counted finding on the same resource, read each one live (read-only), and
+   label it `done`, `done-not-applied`, `open` or `keep`. A `done` you could not
+   read stays `verified: false`. An open item adds only what exceeds our row's
+   stretch, so the larger figure counts once; `check-tracker.sh` refuses anything
+   else, including a combined range that was typed rather than computed.
 2. **Every account or project that bills them.** Audit the ones in scope and list
    each other one with its billed spend as unassessed (COST-AWS-026 for AWS).
    An account the customer did not mention is still spend; it is never silently
@@ -336,7 +343,7 @@ moves the next, it does not get skipped.
 | 1 | Collect and approve scope | Every `unknown` line the blocks print (and the doctor's cost-permission row) is recorded as a gap in the coverage view, the scope ranked by bill share is approved (`scope_approved`) |
 | 2–3 | Deep areas | Each area researched when opened, graded deep, partial or none with evidence |
 | 4 | Draft | `report_status: draft`, every open decision listed with an owner and date |
-| 5 | Tracker check and freeze | The customer's own tracker checked live, totals frozen (`revisions` first entry), `report_status: final` |
+| 5 | Tracker check and freeze | The customer's own tracker checked live in `tracker-comparison.json` (`check-tracker.sh` passes), `asks.md` drafted, totals frozen (`revisions` first entry), `report_status: final` |
 
 After freeze, a total changes only with a new dated `revisions` entry; the
 validator fails a final report whose totals moved without one.
@@ -520,7 +527,13 @@ mkdir -p "$OUT"
 jq -e '.schema=="scoutflo-cost/v1" and (.findings|type=="array") and .summary' "$OUT/findings.json" >/dev/null && echo "findings.json valid"
 grep -q '^# ' "$OUT/report.md" && echo "report.md present"
 # Money-integrity + schema gate (NOT check-report.sh — this is a ranked-savings report):
+# A failed gate below stops this block; never leave an earlier workbook beside new findings.
+rm -f "$OUT/cost-workbook.xlsx" "$OUT/cost-summary.pdf"
 sh "${CLAUDE_PLUGIN_ROOT}/report-standard/check-cost.sh" "$OUT/findings.json"
+# The customer's tracker comparison, when one was made, must tie out before it is shown.
+if [ -f "$OUT/tracker-comparison.json" ]; then
+  sh "${CLAUDE_PLUGIN_ROOT}/report-standard/check-tracker.sh" "$OUT"
+fi
 # Finance workbook + one-page summary from findings.json and sheets/*.csv (see below).
 if command -v python3 >/dev/null 2>&1; then
   python3 "${CLAUDE_PLUGIN_ROOT}/report-standard/cost-workbook.py" write "$OUT" \
@@ -543,7 +556,18 @@ results). After `check-cost.sh` passes, the writer adds the derived sheets as CS
 reliability risks) and renders `cost-workbook.xlsx` and `cost-summary.pdf` from
 `findings.json` and those CSVs. The CSVs stay the source and the fallback: when
 `python3` is missing or the writer refuses, the run is still complete, and the
-completion message says so. The Phase 4 block above runs the writer.
+completion message says so. The Phase 4 block above runs the writer. With a
+tracker comparison, the workbook adds a "Tracker comparison" sheet and the page-one
+summary adds the combined range, what is already done and what was marked done
+but not applied.
+
+**The asks.** Keep `asks.md` in the run folder, filled from
+[the asks templates](references/asks.md) as each need appears: the day-one
+questions in Phase 1, a reliability risk as soon as it is found, and at freeze the
+tracker comparison message, the commitment questions when a saving waits on a
+commitment, the decisions and owners, and the review-call agenda. Fill every number from
+`findings.json` and `tracker-comparison.json`. They are drafts: the operator sends
+them, never this skill.
 
 Append one line to `$(dirname "$OUT")/history.jsonl` (date, `opportunities_total`, `monthly_savings_identified_usd`), replacing any line for the same date **within that target's ledger**. Never a single flat `cost/history.jsonl` across targets: same-date replacement would keep only the last target audited and drop the rest without an error.
 

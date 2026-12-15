@@ -103,6 +103,10 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
+**0.1.260** compares your own cost tracker with the audit (done, marked done
+but not applied, open, keep, each checked live), gives one combined range that
+never counts a saving twice, and drafts the follow-up messages for you to send.
+
 **0.1.259** gives the cost audit a finance workbook (`cost-workbook.xlsx`,
 one sheet per view and inventory) and a one-page executive PDF, and reads
 your own cost tracker from `.xlsx` or `.csv`.

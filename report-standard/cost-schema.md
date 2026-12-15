@@ -207,6 +207,41 @@ present are validated.
 figures. The build-up is the business view beside it, and the report states the
 realistic rule in words.
 
+## Tracker comparison (`tracker-comparison.json`, 0.1.260 and later)
+
+When the customer shares their own cost tracker, the run compares it with its
+findings and writes `tracker-comparison.json` beside `findings.json`
+(schema `scoutflo-cost-tracker/v1`). `report-standard/check-tracker.sh <run_dir>`
+validates it; the workbook writer re-checks the combined range before printing it.
+The tracker's dollar figures are declared context: they never enter
+`estimated_monthly_savings_usd`, `monthly_savings_identified_usd` or `savings_build_up`.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `schema` | string | `scoutflo-cost-tracker/v1` |
+| `source` | string | The tracker file name |
+| `read_at` | string | ISO time the tracker was read |
+| `findings_run_date` | string | Equals `findings.json` `run_date`: a comparison belongs to one run |
+| `items[]` | array | One per tracker row that names a resource (from `cost-workbook.py read-tracker`) |
+| `items[].tracker_row`, `sheet`, `resource`, `action`, `tracker_monthly_usd`, `tracker_status`, `tracker_date` | | As read from the tracker; `tracker_monthly_usd` is null when the tracker gives none |
+| `items[].label` | string | `done` (gone or applied), `done-not-applied` (marked done, still present live), `open`, or `keep` (the team keeps it on purpose) |
+| `items[].verified` | boolean | True only when a live read this run backs the label. A `done` item the run could not read stays `verified: false` (claimed). `done-not-applied` is always verified |
+| `items[].live` | string\|null | What the live read showed. Required for a verified `done` and for every `done-not-applied` |
+| `items[].our_finding` | string\|null | The counted finding (with a savings range, no `double_count_of`) that covers the same resource |
+| `items[].confirmed` | boolean | The owner confirmed this open item. Only an `open` item can be confirmed |
+| `items[].extra_monthly_usd` | number | What the item adds beyond our findings. 0 unless `open`. With no matching finding, the whole tracker figure. With a match, the open items on that finding together add max(0, their tracker total − the finding's stretch): **the larger figure counts once** |
+| `items[].note` | string\|null | Free text, such as an owner's comment |
+| `totals` | object | `tracker`, `done`, `done_verified`, `done_not_applied`, `open`, `keep` (sums of `tracker_monthly_usd`) and `counts` per label; all equal their rows |
+| `extra` | object | `confirmed` and `pending`: sums of `extra_monthly_usd` over confirmed and other items |
+| `combined_range` | object | `{low, realistic, stretch, rule: "ours-plus-tracker-extra"}` = build-up low + confirmed; realistic + confirmed + half the pending extra (pending extra on a row of ours that waits on an open decision counts 0, as that row does); stretch + confirmed + pending. Pending items are the team's own planned actions not yet confirmed by an owner, so realistic takes half, as a midpoint |
+| `disagreements` | array | `{resource, ours, theirs, why}` for every item where our method differs from the tracker's; `[]` when none |
+
+The gate also refuses: an item whose resource is in a counted finding's `affected`
+list but which is not linked to that finding (the same saving would count twice);
+the same resource in two unmatched open rows; a verified `done` item still linked to
+a finding we count as remaining; and a `keep` item linked to one of our rows without
+a matching disagreement.
+
 ## The one hard rule (enforced by `check-cost.sh`)
 
 `estimated_monthly_savings_usd` is non-null **only** when the number came
