@@ -969,11 +969,21 @@ PR; the live smoke against a real estate is a hard merge gate (`AGENTS.md`).
   means no workbook, never an incomplete run. `read-tracker` reads a customer's
   own `.xlsx`/`.csv` tracker as declared context (saved values only). Sheet
   columns: `skills/audit-cost/references/workbook.md`.
+- **Tracker comparison and asks (v0.1.260 and later):** with a customer tracker,
+  the run writes `tracker-comparison.json` (`scoutflo-cost-tracker/v1`, cost-schema
+  "Tracker comparison"): each item labelled done / done-not-applied / open / keep
+  against a live read, open items adding only what exceeds the matched row's stretch,
+  and a combined range computed from the build-up. `report-standard/check-tracker.sh`
+  gates it in Phase 4 before the writer, which adds a "Tracker comparison" sheet and
+  re-checks the range it prints. Tracker dollars never enter the native totals or the
+  build-up. `asks.md` is drafted from `skills/audit-cost/references/asks.md`; the skill
+  never sends it.
 - **SSOT:** [report-standard/cost-schema.md](../report-standard/cost-schema.md);
   each provider's deep lane in `skills/audit-cost/references/<provider>-cost.md`.
 - **Guards:** `report-standard/check-cost.sh` (the money-integrity gate:
   schema, savings arithmetic, the never-invent rule) plus
-  `tests/test-check-cost.sh`; `tests/test-cost-workbook.sh` (workbook, PDF,
+  `tests/test-check-cost.sh`; `tests/test-check-tracker.sh` (tracker comparison:
+  labels, live reads, counts once, computed range); `tests/test-cost-workbook.sh` (workbook, PDF,
   refusal, CSV formula neutralising, tracker reader); `ci/multi-target-consumer-check.sh` (the
   cost-analysis glob shape); selftest: the audit-cost stays-`scoutflo-cost/v1`
   case and the cost-analysis suite (`skills/cost-analysis/tests/`).

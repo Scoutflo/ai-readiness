@@ -34,7 +34,9 @@ DERIVED = [
     ("coverage", "Coverage"),
     ("decisions-pending", "Decisions pending"),
     ("reliability-risks", "Reliability risks"),
+    ("tracker-comparison", "Tracker comparison"),
 ]
+LABEL = {"done": "Done", "done-not-applied": "Marked done, not applied", "open": "Open", "keep": "Keep"}
 INVENTORY = [
     ("servers", "Servers"),
     ("eks-workloads", "EKS workloads"),
@@ -181,7 +183,46 @@ def derived_tables(doc):
     for r in s.get("reliability_risks") or []:
         risk.append([r.get("title"), ", ".join(str(x) for x in r.get("affected") or []), r.get("evidence")])
     return {"priority-plan": plan, "findings": find, "savings-build-up": build,
-            "coverage": cov, "decisions-pending": dec, "reliability-risks": risk}
+            "coverage": cov, "decisions-pending": dec, "reliability-risks": risk,
+            "tracker-comparison": [["Tracker row"]]}
+
+
+def tracker_table(doc, tc):
+    """The customer's tracker beside our findings. Re-checks the combined range it prints."""
+    bu = (doc.get("summary") or {}).get("savings_build_up") or {}
+    items = tc.get("items") or []
+    if tc.get("findings_run_date") != doc.get("run_date"):
+        raise Refuse("tracker-comparison.json belongs to run %s, not %s; run check-tracker.sh"
+                     % (tc.get("findings_run_date"), doc.get("run_date")))
+    c = sum(num(i.get("extra_monthly_usd")) or 0 for i in items if i.get("confirmed"))
+    p = sum(num(i.get("extra_monthly_usd")) or 0 for i in items if not i.get("confirmed"))
+    want = {"low": (num(bu.get("low")) or 0) + c, "realistic": (num(bu.get("realistic")) or 0) + c + p / 2,
+            "stretch": (num(bu.get("stretch")) or 0) + c + p}
+    cr = tc.get("combined_range") or {}
+    for k, v in want.items():
+        got = num(cr.get(k))
+        if got is None or abs(got - v) > 0.01:
+            raise Refuse("tracker combined_range %s is %s but the build-up plus tracker extra gives %.2f; run check-tracker.sh"
+                         % (k, cr.get(k), v))
+    rows = [["Tracker row", "Resource", "Action", "Tracker $/month", "Tracker status", "Checked live as",
+             "Live read", "Our finding", "Extra beyond ours $/month", "Owner-confirmed", "Note"]]
+    for i in items:
+        rows.append([i.get("tracker_row"), i.get("resource"), i.get("action"), i.get("tracker_monthly_usd"),
+                     i.get("tracker_status"), LABEL.get(i.get("label"), i.get("label")) + ("" if i.get("label") != "done" or i.get("verified") else " (claimed, not checked)"),
+                     i.get("live") or "", i.get("our_finding") or "", i.get("extra_monthly_usd"),
+                     "yes" if i.get("confirmed") else "no", i.get("note") or ""])
+    tot = tc.get("totals") or {}
+    rows.append(["Totals", "", "Done since (verified)", tot.get("done_verified"), "", "", "", "", None, "", ""])
+    rows.append(["", "", "Marked done, not applied", tot.get("done_not_applied"), "", "", "", "", None, "", ""])
+    rows.append(["", "", "Still open", tot.get("open"), "", "", "", "", None, "", ""])
+    rows.append(["", "", "Tracker extra: confirmed", None, "", "", "", "", c, "", ""])
+    rows.append(["", "", "Tracker extra: pending", None, "", "", "", "", p, "", ""])
+    rows.append(["Combined", "", "low / realistic / stretch $/month", None, "", "", "",
+                 "%s / %s / %s" % (money(want["low"]), money(want["realistic"]), money(want["stretch"])), None, "", ""])
+    for d in tc.get("disagreements") or []:
+        rows.append(["Disagreement", d.get("resource"), "Ours: %s" % d.get("ours"), None, "Theirs: %s" % d.get("theirs"),
+                     "", "", "", None, "", d.get("why")])
+    return rows, want
 
 
 # ---------------------------------------------------------------- CSV
@@ -471,7 +512,7 @@ class Page:
         return bytes(out)
 
 
-def write_pdf(path, doc, tables):
+def write_pdf(path, doc, tables, tracker=None):
     s = doc.get("summary") or {}
     bu = s.get("savings_build_up") or {}
     p = Page()
@@ -508,6 +549,19 @@ def write_pdf(path, doc, tables):
         p.para("Billed but not assessed: %s %s (%s)." % (ua.get("amount"), ua.get("currency", ""), ua.get("reason", "")), 9)
     if (s.get("indicative_monthly_usd") or 0) > 0:
         p.para("Indicative, list price, before your discounts (not in the totals): %s a month." % money(s.get("indicative_monthly_usd")), 8.5)
+
+    if tracker:
+        tc, want = tracker
+        tot = tc.get("totals") or {}
+        cnt = tot.get("counts") or {}
+        p.heading("With your own tracker (%s)" % tc.get("source", ""))
+        p.para("Combined remaining potential, counting each saving once: low %s, realistic %s, stretch %s a month."
+               % (money(want["low"]), money(want["realistic"]), money(want["stretch"])), 9.5, True)
+        p.para("Already done since your tracker started: %s a month, %s of it checked live. Marked done but not applied yet: %d item(s), %s a month. Still open: %d item(s)."
+               % (money(tot.get("done")), money(tot.get("done_verified")), cnt.get("done_not_applied", 0),
+                  money(tot.get("done_not_applied")), cnt.get("open", 0)), 9)
+        if tc.get("disagreements"):
+            p.para("Where we differ: %d item(s), listed on the Tracker comparison sheet." % len(tc["disagreements"]), 9)
 
     def listing(title, rows, fmt, limit):
         body = rows[1:]
@@ -564,6 +618,15 @@ def cmd_write(run_dir):
     if doc.get("schema") != "scoutflo-cost/v1":
         raise Refuse("findings.json is not scoutflo-cost/v1")
     tables = derived_tables(doc)
+    tracker = None
+    tpath = os.path.join(run_dir, "tracker-comparison.json")
+    if os.path.isfile(tpath):
+        with open(tpath, encoding="utf-8") as fh:
+            tc = json.load(fh, parse_constant=no_constant)
+        if tc.get("schema") != "scoutflo-cost-tracker/v1":
+            raise Refuse("tracker-comparison.json is not scoutflo-cost-tracker/v1")
+        tables["tracker-comparison"], want = tracker_table(doc, tc)
+        tracker = (tc, want)
     os.makedirs(sheets_dir, exist_ok=True)
     for slug, _ in DERIVED:
         write_csv(os.path.join(sheets_dir, slug + ".csv"), tables[slug])
@@ -576,7 +639,7 @@ def cmd_write(run_dir):
         if os.path.isfile(path):
             sheets.append((title, read_csv_rows(path)))
     write_xlsx(os.path.join(run_dir, "cost-workbook.xlsx"), sheets, doc.get("generated_at") or "")
-    cut = write_pdf(os.path.join(run_dir, "cost-summary.pdf"), doc, tables)
+    cut = write_pdf(os.path.join(run_dir, "cost-summary.pdf"), doc, tables, tracker)
     print("cost-workbook.xlsx: %d sheets; cost-summary.pdf: 1 page%s; CSVs in sheets/"
           % (len(sheets), "" if not cut else " (%d section(s) shortened to fit)" % cut))
 

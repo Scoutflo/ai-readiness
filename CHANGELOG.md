@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.260
+
+`audit-cost` compares the customer's own cost tracker with its findings. Each
+tracker item is read live and labelled done, marked done but not applied, open
+or keep; an open item that overlaps one of our rows adds only what goes beyond
+it, so no saving is counted twice. The comparison gives a combined range (our
+build-up plus the tracker's extra: owner-confirmed extra in every case, the rest
+at half in the realistic case) and lists where the two methods differ. A new
+gate, `check-tracker.sh`, refuses a comparison whose labels lack a live read or
+whose totals and range were typed rather than computed. The workbook gains a
+Tracker comparison sheet and the one-page summary a "with your own tracker"
+section. The run also drafts its messages in `asks.md` (day-one questions,
+tracker comparison, commitment questions, reliability risks, decision owners,
+call agenda); the operator sends them, never the skill.
+
 ## 0.1.259
 
 `audit-cost` now leaves a finance workbook and a one-page executive summary
