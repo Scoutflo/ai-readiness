@@ -56,6 +56,7 @@ printf 'Volume ID,GiB,State,List $/month\nvol-synthetic-1,100,in-use,8\n' > "$RU
 # Opening an XLSX in our own reader below covers the round trip; the fixture must also
 # pass the money validator, so the writer is exercised on a shape the skill can emit.
 sh "$ROOT/report-standard/check-cost.sh" "$RUN/findings.json" >/dev/null 2>&1 || fail "synthetic fixture does not pass check-cost.sh"
+cp "$RUN/findings.json" "$W/good.json"
 
 out=$(python3 "$PY" write "$RUN") || fail "writer failed: $out"
 for f in cost-workbook.xlsx cost-summary.pdf sheets/priority-plan.csv sheets/findings.csv sheets/savings-build-up.csv sheets/coverage.csv; do
@@ -104,7 +105,7 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 srv = [s for s in d["sheets"] if s["name"] == "Servers"][0]
 assert srv["kind"] == "items" and [r["resource"] for r in srv["rows"]] == ["i-synthetic-1", "i-synthetic-2"], srv
-assert srv["rows"][0]["monthly_usd"] == 70.08, srv["rows"][0]
+assert srv["rows"][0]["monthly_saving_usd"] is None, "an on-demand price was read as a saving"
 PY
 
 # Totals that do not tie out: refuse, write nothing new.
@@ -161,10 +162,10 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 t = [s for s in d["sheets"] if s["name"] == "Tracker"][0]
 assert t["kind"] == "items" and t["header_row"] == 3, t
-assert t["columns"]["resource"] == "Instance / Resource ID" and t["columns"]["monthly_usd"] == "Est. saving ($/month)", t["columns"]
+assert t["columns"]["resource"] == "Instance / Resource ID" and t["columns"]["monthly_saving_usd"] == "Est. saving ($/month)", t["columns"]
 r1, r2 = t["rows"]
-assert r1 == {"row": 4, "resource": "i-synthetic-1", "action": "Rightsize", "monthly_usd": 120, "date": "2026-01-15", "status": "Done"}, r1
-assert r2["resource"] == "vol-synthetic-9" and r2["monthly_usd"] is None, r2
+assert r1 == {"row": 4, "resource": "i-synthetic-1", "action": "Rightsize", "monthly_saving_usd": 120, "date": "2026-01-15", "status": "Done"}, r1
+assert r2["resource"] == "vol-synthetic-9" and r2["monthly_saving_usd"] is None, r2
 n = [s for s in d["sheets"] if s["name"] == "Notes"][0]
 assert n["kind"] == "context", n
 assert [s for s in d["sheets"] if s["name"] == "Old"][0]["hidden"] is True
@@ -173,7 +174,7 @@ assert any("formula cell(s) had no saved value" in w for w in d["warnings"]), d[
 PY
 
 printf 'ID,Action,Monthly,Status\ni-synthetic-1,Rightsize,"$1,200",done\n' > "$W/tracker.csv"
-python3 "$PY" read-tracker "$W/tracker.csv" | python3 -c 'import json,sys; d=json.load(sys.stdin); r=d["sheets"][0]["rows"][0]; assert r["monthly_usd"]==1200 and r["resource"]=="i-synthetic-1", r' || fail "CSV tracker"
+python3 "$PY" read-tracker "$W/tracker.csv" | python3 -c 'import json,sys; d=json.load(sys.stdin); r=d["sheets"][0]["rows"][0]; assert r["monthly_saving_usd"]==1200 and r["resource"]=="i-synthetic-1", r' || fail "CSV tracker"
 
 # A DOCTYPE in any part is refused before parsing.
 sed -i.bak 's#<?xml version="1.0" encoding="UTF-8"?>#<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "aaaa">]>#' "$T/xl/sharedStrings.xml"
@@ -184,5 +185,74 @@ for d,_,fs in os.walk("."):
     for f in fs: z.write(os.path.join(d,f), os.path.relpath(os.path.join(d,f),"."))' "$W/tracker.xlsx")
 if python3 "$PY" read-tracker "$W/tracker.xlsx" >/dev/null 2>"$W/err"; then fail "a DOCTYPE was parsed"; fi
 grep -q "DOCTYPE" "$W/err" || fail "DOCTYPE refusal not named"
+
+# Review-round regressions (each failed before its fix).
+R2="$W/run2"; mkdir -p "$R2/sheets"
+sed -n '1,$p' "$W/good.json" > "$R2/findings.json"
+printf 'Name,Instance ID,Version,Disk GiB,Note\nweb,0123456789,5.10,08,%s\n' "$(python3 -c 'print("x"*40000)')" > "$R2/sheets/servers.csv"
+printf 'Resource\nr1\n' > "$R2/sheets/kubernetes-node-pool-inventory-east.csv"
+printf 'Resource\nr2\n' > "$R2/sheets/kubernetes-node-pool-inventory-west.csv"
+printf 'Resource\nr3\n' > "$R2/sheets/history.csv"
+printf 'Resource\nr4\n' > "$R2/sheets/priority plan.csv"
+python3 "$PY" write "$R2" >/dev/null || fail "writer failed on the regression fixture"
+python3 - "$R2" <<'PY' || fail "review regressions (numbers, sheet names, long cells)"
+import sys, zipfile, re
+z = zipfile.ZipFile(sys.argv[1] + "/cost-workbook.xlsx")
+names = re.findall(r'<sheet name="([^"]+)"', z.read("xl/workbook.xml").decode())
+low = [n.lower() for n in names]
+assert len(set(low)) == len(low), names
+assert all(1 <= len(n) <= 31 and n.lower() != "history" for n in names), names
+srv = z.read("xl/worksheets/sheet%d.xml" % (names.index("Servers") + 1)).decode()
+for text in (">0123456789<", ">5.10<", ">08<"):
+    assert text in srv, "kept as text: " + text
+assert "[cut: full value in sheets/*.csv]" in srv
+assert max(len(m) for m in re.findall(r"<t[^>]*>([^<]*)</t>", srv)) <= 32767
+PY
+
+# NaN in findings.json is refused, and an old workbook never survives a refusal.
+python3 "$PY" write "$R2" >/dev/null
+sed 's/"share_of_bill_pct":60/"share_of_bill_pct":NaN/' "$W/good.json" > "$R2/findings.json"
+if python3 "$PY" write "$R2" 2>/dev/null; then fail "NaN accepted"; fi
+[ ! -e "$R2/cost-workbook.xlsx" ] && [ ! -e "$R2/cost-summary.pdf" ] && [ ! -e "$R2/sheets/priority-plan.csv" ] || fail "a stale workbook survived a refusal"
+
+# A by_timing bucket that does not tie out is refused, like check-cost.sh refuses it.
+python3 - "$W/good.json" "$R2/findings.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); d["summary"]["savings_build_up"]["by_timing"]["this_quarter"]["stretch"] = 999
+json.dump(d, open(sys.argv[2], "w"))
+PY
+if python3 "$PY" write "$R2" 2>"$W/err"; then fail "a wrong by_timing bucket was accepted"; fi
+grep -q "by_timing this-quarter" "$W/err" || fail "by_timing refusal not named: $(cat "$W/err")"
+
+# Tracker: a cost column is not a saving, an instance type is not a resource, and
+# a UTF-16 part (which could hide an ENTITY from a byte search) is refused.
+printf 'Service,Instance type,Monthly cost,Est. savings,Status\nweb-a,m5.large,300,120,open\n' > "$W/t2.csv"
+python3 "$PY" read-tracker "$W/t2.csv" | python3 -c 'import json,sys; d=json.load(sys.stdin); s=d["sheets"][0]; c=s["columns"]
+assert c["resource"]=="Service" and c["monthly_saving_usd"]=="Est. savings", c
+assert s["rows"][0]["monthly_saving_usd"]==120, s["rows"]' || fail "tracker column choice"
+python3 - "$T" <<'PY'
+import sys
+p = sys.argv[1] + "/xl/sharedStrings.xml"
+open(p, "wb").write('<?xml version="1.0" encoding="UTF-16"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>x</t></si></sst>'.encode("utf-16"))
+PY
+rm -f "$W/tracker.xlsx"
+(cd "$T" && python3 -c 'import zipfile,os,sys
+z=zipfile.ZipFile(sys.argv[1],"w")
+for d,_,fs in os.walk("."):
+    for f in fs: z.write(os.path.join(d,f), os.path.relpath(os.path.join(d,f),"."))' "$W/tracker.xlsx")
+if python3 "$PY" read-tracker "$W/tracker.xlsx" >/dev/null 2>"$W/err"; then fail "a UTF-16 part was parsed"; fi
+grep -q "not UTF-8" "$W/err" || fail "UTF-16 refusal not named: $(cat "$W/err")"
+
+# A chart sheet and a bad shared-string index give warnings, never a traceback.
+printf '%s' '<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Resource ID</t></si><si><t>Status</t></si></sst>' > "$T/xl/sharedStrings.xml"
+printf '%s' '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>99</v></c></row></sheetData></worksheet>' > "$T/xl/worksheets/sheet1.xml"
+printf '%s' '<?xml version="1.0" encoding="UTF-8"?><chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>' > "$T/xl/worksheets/sheet2.xml"
+rm -f "$W/tracker.xlsx"
+(cd "$T" && python3 -c 'import zipfile,os,sys
+z=zipfile.ZipFile(sys.argv[1],"w")
+for d,_,fs in os.walk("."):
+    for f in fs: z.write(os.path.join(d,f), os.path.relpath(os.path.join(d,f),"."))' "$W/tracker.xlsx")
+python3 "$PY" read-tracker "$W/tracker.xlsx" > "$W/tr3.json" 2>"$W/err" || fail "reader crashed: $(cat "$W/err")"
+grep -q "chart or dialog sheet" "$W/tr3.json" && grep -q "points past the shared strings" "$W/tr3.json" || fail "robustness warnings missing"
 
 echo "PASS: cost workbook, one-page summary, CSV fallback, refusal and tracker reader"

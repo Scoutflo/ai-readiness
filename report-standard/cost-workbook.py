@@ -18,6 +18,7 @@ Read-only towards every cloud: it touches only local files.
 import csv
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -62,16 +63,19 @@ def num(v):
     if isinstance(v, bool) or v is None:
         return None
     if isinstance(v, (int, float)):
-        return v
+        return v if math.isfinite(v) else None
     try:
-        return float(str(v).replace(",", "").replace("$", "").strip())
+        f = float(str(v).replace(",", "").replace("$", "").strip())
     except ValueError:
         return None
+    return f if math.isfinite(f) else None
 
 
 def money(v):
     n = num(v)
-    return "-" if n is None else "${:,.0f}".format(n)
+    if n is None:
+        return "-"
+    return ("-$" if n < 0 else "$") + "{:,.0f}".format(abs(n))
 
 
 def affected_text(f):
@@ -139,9 +143,17 @@ def derived_tables(doc):
     if bu:
         for k in tot:
             want = num(bu.get(k))
-            if want is None or abs(want - tot[k]) > 0.5:
+            if want is None or abs(want - tot[k]) > 0.01:
                 raise Refuse("build-up %s is %s but its counted rows sum to %.2f; run check-cost.sh"
                              % (k, bu.get(k), tot[k]))
+            for tk in TIMING:
+                got = sum(num(rng(f, k)) or 0 for f in rows if f.get("timing") == tk)
+                bt = (bu.get("by_timing") or {}).get(tk.replace("-", "_"))
+                want = num(bt.get(k)) if isinstance(bt, dict) else None
+                if want is None or abs(want - got) > 0.01:
+                    raise Refuse("build-up by_timing %s %s does not equal its rows (%.2f); run check-cost.sh" % (tk, k, got))
+        if bu.get("rows") != len(rows) or bu.get("duplicates_excluded") != len([f for f in fs if f.get("double_count_of")]):
+            raise Refuse("build-up rows or duplicates_excluded do not match the findings; run check-cost.sh")
     build.append(["Total", "", "", tot["low"], tot["realistic"], tot["stretch"]])
     dup = [f for f in fs if f.get("double_count_of")]
     for f in dup:
@@ -177,7 +189,7 @@ def derived_tables(doc):
 def csv_cell(v):
     if v is None:
         return ""
-    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") and num(v) is None:
+    if isinstance(v, str) and (v[:1] in ("\t", "\r") or v.lstrip()[:1] in ("=", "+", "-", "@", "\uff1d", "\uff0b", "\uff0d", "\uff20")) and num(v) is None:
         return "'" + v  # a spreadsheet must never read a cell as a formula
     return v
 
@@ -187,6 +199,9 @@ def write_csv(path, rows):
         w = csv.writer(fh)
         for r in rows:
             w.writerow([csv_cell(c) for c in r])
+
+
+csv.field_size_limit(4 * 1024 * 1024)
 
 
 def read_csv_rows(path):
@@ -211,6 +226,20 @@ def col_name(i):
 
 
 XML_BAD = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")
+PLAIN_NUMBER = re.compile(r"-?(0|[1-9]\d{0,14})(\.\d{0,14}[1-9])?")
+CELL_MAX = 32767
+
+
+def cell_number(v):
+    """A number to store as a number, or None to keep the value as text (IDs, versions, zeros)."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v if abs(v) < 10 ** 15 else None
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    s = str(v).strip()
+    return float(s) if PLAIN_NUMBER.fullmatch(s) else None
 
 
 def x(v):
@@ -224,9 +253,7 @@ def sheet_xml(rows, money_cols):
         cells = []
         for ci, v in enumerate(r):
             ref = col_name(ci) + str(ri)
-            n = num(v) if not isinstance(v, str) or ri > 1 else None
-            if isinstance(v, str) and ri > 1 and re.fullmatch(r"-?\d+(\.\d+)?", v.strip() or "x"):
-                n = float(v)
+            n = cell_number(v) if ri > 1 else None
             if v is None or v == "":
                 continue
             if ri == 1:
@@ -234,10 +261,12 @@ def sheet_xml(rows, money_cols):
                 text = str(v)
             elif n is not None and not isinstance(v, bool):
                 style = ' s="2"' if ci in money_cols else ""
-                cells.append('<c r="%s"%s><v>%s</v></c>' % (ref, style, repr(float(n)) if isinstance(n, float) else n))
+                cells.append('<c r="%s"%s><v>%s</v></c>' % (ref, style, repr(n)))
                 text = money(n) if ci in money_cols else str(n)
             else:
                 text = str(v)
+                if len(text) > CELL_MAX:
+                    text = text[:CELL_MAX - 40] + " [cut: full value in sheets/*.csv]"
                 cells.append('<c r="%s" t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>' % (ref, x(text)))
             widths[ci] = max(widths.get(ci, 8), min(60, len(text) + 2))
         out.append('<row r="%d">%s</row>' % (ri, "".join(cells)))
@@ -249,6 +278,23 @@ def sheet_xml(rows, money_cols):
             '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
             + pane + ("<cols>%s</cols>" % cols if cols else "")
             + "<sheetData>%s</sheetData></worksheet>" % "".join(out))
+
+
+def sheet_names(titles):
+    """Excel rules: 1-31 characters, none of []*?/\\:, no leading or trailing apostrophe,
+    not "History", unique ignoring case."""
+    out, seen = [], set()
+    for t in titles:
+        base = re.sub(r"[\[\]\*\?/\\:]", " ", XML_BAD.sub("", str(t))).strip().strip("'").strip() or "Sheet"
+        if base.lower() == "history":
+            base = "History sheet"
+        name, n = base[:31].rstrip(), 2
+        while name.lower() in seen:
+            suffix = " (%d)" % n
+            name, n = base[:31 - len(suffix)].rstrip() + suffix, n + 1
+        seen.add(name.lower())
+        out.append(name)
+    return out
 
 
 def write_xlsx(path, sheets, stamp):
@@ -263,13 +309,13 @@ def write_xlsx(path, sheets, stamp):
           '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>']
     wb_sheets, wb_rels = [], []
     files = {}
+    names = sheet_names([title for title, _ in sheets])
     for i, (title, rows) in enumerate(sheets, 1):
         hdr = [str(h) for h in (rows[0] if rows else [])]
         mc = {j for j, h in enumerate(hdr) if "$" in h}
         files["xl/worksheets/sheet%d.xml" % i] = sheet_xml(rows, mc)
         ct.append('<Override PartName="/xl/worksheets/sheet%d.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' % i)
-        safe = re.sub(r"[\[\]\*\?/\\:]", " ", title)[:31]
-        wb_sheets.append('<sheet name="%s" sheetId="%d" r:id="rId%d"/>' % (x(safe), i, i))
+        wb_sheets.append('<sheet name="%s" sheetId="%d" r:id="rId%d"/>' % (x(names[i - 1]), i, i))
         wb_rels.append('<Relationship Id="rId%d" Type="%s/worksheet" Target="worksheets/sheet%d.xml"/>' % (i, ns_r, i))
     n = len(sheets) + 1
     wb_rels.append('<Relationship Id="rId%d" Type="%s/styles" Target="styles.xml"/>' % (n, ns_r))
@@ -285,7 +331,7 @@ def write_xlsx(path, sheets, stamp):
                                   'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" '
                                   'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
                                   '<dc:title>Cloud cost review</dc:title><dc:creator>Scoutflo AI Readiness</dc:creator>'
-                                  '<dcterms:created xsi:type="dcterms:W3CDTF">%s</dcterms:created></cp:coreProperties>' % x(stamp))
+                                  '%s</cp:coreProperties>' % (('<dcterms:created xsi:type="dcterms:W3CDTF">%s</dcterms:created>' % x(stamp)) if stamp else ""))
     files["xl/workbook.xml"] = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                                 '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="%s">'
                                 '<sheets>%s</sheets></workbook>' % (ns_r, "".join(wb_sheets)))
@@ -329,7 +375,14 @@ def tw(s, size):
 def ascii_text(s):
     s = str(s).replace("—", "-").replace("–", "-").replace("’", "'").replace("‘", "'")
     s = s.replace("“", '"').replace("”", '"').replace("…", "...").replace("→", "->")
-    return "".join(c if 32 <= ord(c) <= 126 else "?" for c in s)
+    out = []
+    for c in s:
+        try:
+            ok = ord(c) >= 32 and len(c.encode("cp1252")) == 1
+        except UnicodeEncodeError:
+            ok = False
+        out.append(c if ok else "?")
+    return "".join(out)
 
 
 def wrap(s, size, width):
@@ -390,12 +443,14 @@ class Page:
             return False
         self.y -= 8
         ok = self.para(s, 11, True, color=(0.04, 0.24, 0.38))
+        if not ok:
+            return False
         self.ops.append("0.85 0.89 0.93 RG 1 w %.1f %.1f m %.1f %.1f l S" % (self.M, self.y, self.W - self.M, self.y))
         self.y -= 3
         return ok
 
     def bytes(self):
-        stream = "\n".join(self.ops).encode("latin-1")
+        stream = "\n".join(self.ops).encode("cp1252")
         objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
                 b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
                 ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>"
@@ -495,12 +550,20 @@ def write_pdf(path, doc, tables):
 
 
 def cmd_write(run_dir):
+    sheets_dir = os.path.join(run_dir, "sheets")
+    # A refusal must never leave last run's workbook beside this run's findings.
+    for stale in [os.path.join(run_dir, "cost-workbook.xlsx"), os.path.join(run_dir, "cost-summary.pdf")] + \
+            [os.path.join(sheets_dir, slug + ".csv") for slug, _ in DERIVED]:
+        if os.path.isfile(stale):
+            os.remove(stale)
+
+    def no_constant(c):
+        raise Refuse("findings.json contains %s, which is not a number" % c)
     with open(os.path.join(run_dir, "findings.json"), encoding="utf-8") as fh:
-        doc = json.load(fh)
+        doc = json.load(fh, parse_constant=no_constant)
     if doc.get("schema") != "scoutflo-cost/v1":
         raise Refuse("findings.json is not scoutflo-cost/v1")
     tables = derived_tables(doc)
-    sheets_dir = os.path.join(run_dir, "sheets")
     os.makedirs(sheets_dir, exist_ok=True)
     for slug, _ in DERIVED:
         write_csv(os.path.join(sheets_dir, slug + ".csv"), tables[slug])
@@ -521,12 +584,17 @@ def cmd_write(run_dir):
 # ---------------------------------------------------------------- tracker reader
 
 SYN = {
-    "resource": ["resource id", "resource", "instance id", "volume id", "arn", "bucket", "cluster", "id", "instance",
-                 "resource name", "service", "name"],
+    "resource": ["resource id", "resource", "instance id", "volume id", "arn", "bucket", "log group", "function",
+                 "repository", "workload", "id", "instance", "resource name", "name", "cluster", "service"],
     "action": ["action", "recommendation", "task", "item", "description", "what", "change", "opportunity"],
-    "monthly_usd": ["$/month", "per month", "monthly", "saving", "savings", "cost/month", "usd", "amount", "$"],
+    "monthly_saving_usd": ["saving $/month", "savings $/month", "savings", "saving", "$/month", "per month", "monthly"],
     "date": ["done on", "due", "date", "eta", "target", "deadline", "when"],
     "status": ["status", "state", "done", "progress"],
+}
+# A header that names a property, not the resource; or a cost, not a saving.
+NOT_FOR = {
+    "resource": ("type", "class", "family", "size", "count", "owner", "region", "zone"),
+    "monthly_saving_usd": ("cost", "spend", "price", "bill", "on-demand", "list"),
 }
 
 
@@ -544,7 +612,9 @@ def map_header(row):
             for i, c in enumerate(cells):
                 if i in used or not c:
                     continue
-                if c == syn or (len(syn) > 2 and syn in c) or (syn == "$" and "$" in c):
+                if any(w in c for w in NOT_FOR.get(field, ())) and "sav" not in c:
+                    continue
+                if c == syn or (len(syn) > 2 and syn in c):
                     if best is None or rank < best[0]:
                         best = (rank, i)
             if best:
@@ -564,7 +634,7 @@ def tracker_sheet(name, rows, hidden=False):
             best = (score, ri, m)
     _, hr, cols = best
     info = {"name": name, "hidden": hidden, "row_count": len(rows)}
-    if hr is None or "resource" not in cols or len(cols) < 2:
+    if hr is None or "resource" not in cols:
         info["kind"] = "context"
         return info
     info.update(kind="items", header_row=hr + 1,
@@ -576,12 +646,16 @@ def tracker_sheet(name, rows, hidden=False):
         if res in (None, ""):
             continue
         info["rows"].append({"row": ri + 1, "resource": str(res), "action": get("action"),
-                             "monthly_usd": num(get("monthly_usd")), "date": get("date"), "status": get("status")})
+                             "monthly_saving_usd": num(get("monthly_saving_usd")), "date": get("date"), "status": get("status")})
     return info
 
 
 def safe_xml(z, name):
     data = z.read(name)
+    head = data[:200]
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in data[:400] or \
+            re.search(rb'encoding\s*=\s*["\'](?!utf-8["\'])', head, re.I):
+        raise Refuse("%s is not UTF-8 XML; save the file again from a spreadsheet app as .xlsx" % name)
     if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
         raise Refuse("%s declares a DOCTYPE or ENTITY; refusing to parse it" % name)
     return ET.fromstring(data)
@@ -602,7 +676,8 @@ def read_xlsx(path):
         shared = []
         if "xl/sharedStrings.xml" in names:
             for si in safe_xml(z, "xl/sharedStrings.xml").findall("m:si", ns):
-                shared.append("".join(t.text or "" for t in si.iter(M + "t")))
+                parts = si.findall("m:t", ns) + si.findall("m:r/m:t", ns)  # never the phonetic rPh text
+                shared.append("".join(t.text or "" for t in parts))
         date_styles = set()
         if "xl/styles.xml" in names:
             st = safe_xml(z, "xl/styles.xml")
@@ -628,6 +703,9 @@ def read_xlsx(path):
                 warnings.append("sheet %r has no part; skipped" % sh.get("name"))
                 continue
             root = safe_xml(z, t)
+            if root.find("m:sheetData", ns) is None:
+                warnings.append("sheet %r holds no cells (a chart or dialog sheet); skipped" % sh.get("name"))
+                continue
             rows = []
             formula_blank = 0
             for r in root.find("m:sheetData", ns).findall("m:row", ns):
@@ -655,7 +733,10 @@ def read_xlsx(path):
                         formula_blank += 1
                         val = None
                     elif typ == "s" and v is not None:
-                        val = shared[int(v.text)]
+                        k = int(v.text)
+                        val = shared[k] if 0 <= k < len(shared) else None
+                        if val is None:
+                            warnings.append("sheet %r cell %s points past the shared strings; read as empty" % (sh.get("name"), ref))
                     elif typ == "inlineStr":
                         val = "".join(tt.text or "" for tt in c.iter(M + "t"))
                     elif typ == "b" and v is not None:
@@ -664,7 +745,7 @@ def read_xlsx(path):
                         val = v.text
                     elif v is not None and v.text is not None:
                         f = float(v.text)
-                        if int(c.get("s", "0")) in date_styles:
+                        if int(c.get("s", "0")) in date_styles and 0 <= f < 2958466:
                             base = datetime(1904, 1, 1) if date1904 else datetime(1899, 12, 30)
                             val = (base + timedelta(days=f)).date().isoformat()
                         else:
@@ -708,7 +789,8 @@ def main(argv):
     except Refuse as e:
         sys.stderr.write("cost-workbook: refused: %s\n" % e)
         return 2
-    except (OSError, ValueError, KeyError, zipfile.BadZipFile, ET.ParseError) as e:
+    except (OSError, ValueError, KeyError, IndexError, AttributeError, OverflowError, csv.Error,
+            zipfile.BadZipFile, ET.ParseError) as e:
         sys.stderr.write("cost-workbook: failed: %s: %s\n" % (type(e).__name__, e))
         return 1
     return 0

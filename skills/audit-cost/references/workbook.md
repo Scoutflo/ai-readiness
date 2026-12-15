@@ -11,9 +11,17 @@ three forms of the same facts in its run folder:
 | `cost-summary.pdf` | One A4 page for an executive | Same writer, from `findings.json` only |
 
 The writer uses the Python 3 standard library only; nothing is installed. It
-refuses (exit 2, no workbook written) when `savings_build_up` does not equal its
-counted rows, so the spreadsheet can never show a total that `check-cost.sh` would
-reject. Run `check-cost.sh` first; the writer is not a validator for everything else.
+first removes any workbook, summary and derived CSVs left by an earlier write of
+the same run, then refuses (exit 2) when `savings_build_up`, any of its timing
+buckets, or its row and overlap counts do not equal the findings, or when
+`findings.json` holds `NaN` or `Infinity`. Run `check-cost.sh` first; the writer
+re-checks the totals it prints, not everything else.
+
+Text that looks like a number but is not one (an ID with a leading zero, a
+version such as `5.10`, more than 15 digits) stays text. A cell longer than
+Excel's 32,767-character limit is cut in the workbook and kept whole in the CSV.
+Sheet names follow Excel's rules (31 characters, unique ignoring case, never
+`History`).
 
 ## Derived sheets (always written by the writer)
 
@@ -55,10 +63,12 @@ or second column so the tracker reader and a later tracker comparison can join o
 `cost-workbook.py read-tracker <file.xlsx|file.csv>` prints JSON: per sheet, the
 header row it chose and the rows with resource, action, monthly amount, date and
 status. Headers are matched loosely ("Instance / Resource ID", "Est. saving
-($/month)", "Done on"). A sheet without a resource column is listed as context, not
-items. Formulas are never evaluated: the saved value is read, and a formula with no
-saved value is read as empty with a warning. A file declaring a DOCTYPE or expanding
-past 64 MB is refused. Old `.xls` and Google Sheets links are not read: ask for an
+($/month)", "Done on"); a column named for a cost, price or on-demand figure is
+never read as a saving, and a type, class or size column is never the resource.
+The saving comes back as `monthly_saving_usd`. A sheet without a resource column
+is listed as context, not items; a chart sheet is skipped with a warning. Formulas are never evaluated: the saved value is read, and a formula with no
+saved value is read as empty with a warning. A file whose parts are not UTF-8,
+that declares a DOCTYPE or ENTITY, or that expands past 64 MB is refused. Old `.xls` and Google Sheets links are not read: ask for an
 `.xlsx` or `.csv` export.
 
 The tracker is declared context (see "Ask for what the bill cannot tell you" in the
