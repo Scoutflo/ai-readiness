@@ -67,6 +67,22 @@ jq '.items[0].tracker_monthly_usd=300 | .items[0].extra_monthly_usd=200 | .items
     | .totals.tracker=970 | .totals.open=650 | .totals.counts.open=3 | .extra.confirmed=400 | .combined_range.low=800 | .combined_range.realistic=825 | .combined_range.stretch=1350' "$W/good.json" > "$W/t.json"
 bad "two items sharing a row, each compared to the whole stretch"
 
+# Review-round regressions: each passed the gate before its fix.
+jq '.items[0].our_finding=null | .items[0].extra_monthly_usd=600 | .extra.confirmed=600 | .combined_range.low=1000 | .combined_range.realistic=1025 | .combined_range.stretch=1550' "$W/good.json" > "$W/t.json"
+bad "a resource our counted row covers, left unlinked so its saving counts again"
+jq '.items += [.items[1] | .tracker_row=10] | .totals.tracker=1020 | .totals.open=700 | .totals.counts.open=3 | .extra.pending=100 | .combined_range.realistic=650 | .combined_range.stretch=1200' "$W/good.json" > "$W/t.json"
+bad "the same unmatched resource in two open rows"
+jq '.items[2].our_finding="COST-AWS-001"' "$W/good.json" > "$W/t.json"
+bad "verified done but still linked to a row we count as remaining"
+jq '.items[4].our_finding="COST-AWS-002" | .disagreements=[]' "$W/good.json" > "$W/t.json"
+bad "keep on one of our rows with no disagreement recorded"
+# Pending extra on a row that waits on an open decision counts 0 in realistic.
+NEW='{"tracker_row":11,"sheet":"Tracker","resource":"/synthetic/app","action":"Shorten retention","tracker_monthly_usd":700,"tracker_status":"Open","tracker_date":null,"label":"open","verified":false,"live":"retention never expires","our_finding":"COST-AWS-002","confirmed":false,"extra_monthly_usd":200,"note":null}'
+jq --argjson n "$NEW" '.items += [$n] | .totals.tracker=1670 | .totals.open=1350 | .totals.counts.open=3 | .extra.pending=250 | .combined_range.stretch=1350' "$W/good.json" > "$W/t.json"
+ok "pending extra behind an open decision adds 0 to realistic"
+jq --argjson n "$NEW" '.items += [$n] | .totals.tracker=1670 | .totals.open=1350 | .totals.counts.open=3 | .extra.pending=250 | .combined_range.realistic=725 | .combined_range.stretch=1350' "$W/good.json" > "$W/t.json"
+bad "pending extra behind an open decision counted at half in realistic"
+
 # The workbook shows the comparison only as computed, and refuses a typed range.
 if command -v python3 >/dev/null; then
   R="$W/run"; mkdir -p "$R"; cp "$W/findings.json" "$R/"; cp "$W/good.json" "$R/tracker-comparison.json"
@@ -74,6 +90,12 @@ if command -v python3 >/dev/null; then
   python3 -c 'import sys,zipfile; sys.exit(0 if b"name=\"Tracker comparison\"" in zipfile.ZipFile(sys.argv[1]).read("xl/workbook.xml") else 1)' "$R/cost-workbook.xlsx" || fail "no Tracker comparison sheet"
   grep -q "low \$600, realistic \$625, stretch \$1,150" "$R/cost-summary.pdf" || fail "PDF lacks the combined range"
   grep -q "Marked done, not applied" "$R/sheets/tracker-comparison.csv" || fail "derived CSV lacks the done-not-applied row"
+  jq '.totals.done=99999 | .totals.counts.open=null' "$W/good.json" > "$R/tracker-comparison.json"
+  python3 "$ROOT/report-standard/cost-workbook.py" write "$R" >/dev/null || fail "writer failed on typed totals it should recompute"
+  grep -q "Already done since your tracker started: \$300 a month" "$R/cost-summary.pdf" || fail "PDF printed a typed total"
+  jq '.items[0].label=null' "$W/good.json" > "$R/tracker-comparison.json"
+  if python3 "$ROOT/report-standard/cost-workbook.py" write "$R" 2>"$W/err" >/dev/null; then fail "writer accepted an item with no label"; fi
+  grep -q "refused: a tracker item has no valid label" "$W/err" || fail "no clean refusal for a missing label: $(cat "$W/err")"
   jq '.combined_range.stretch=2000' "$W/good.json" > "$R/tracker-comparison.json"
   if python3 "$ROOT/report-standard/cost-workbook.py" write "$R" 2>"$W/err" >/dev/null; then fail "writer printed a typed combined range"; fi
   grep -q "combined_range stretch" "$W/err" || fail "refusal did not name the range: $(cat "$W/err")"

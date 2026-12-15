@@ -233,8 +233,14 @@ The tracker's dollar figures are declared context: they never enter
 | `items[].note` | string\|null | Free text, such as an owner's comment |
 | `totals` | object | `tracker`, `done`, `done_verified`, `done_not_applied`, `open`, `keep` (sums of `tracker_monthly_usd`) and `counts` per label; all equal their rows |
 | `extra` | object | `confirmed` and `pending`: sums of `extra_monthly_usd` over confirmed and other items |
-| `combined_range` | object | `{low, realistic, stretch, rule: "ours-plus-tracker-extra"}` = build-up low + confirmed; realistic + confirmed + pending ÷ 2; stretch + confirmed + pending |
+| `combined_range` | object | `{low, realistic, stretch, rule: "ours-plus-tracker-extra"}` = build-up low + confirmed; realistic + confirmed + half the pending extra (pending extra on a row of ours that waits on an open decision counts 0, as that row does); stretch + confirmed + pending. Pending items are the team's own planned actions not yet confirmed by an owner, so realistic takes half, as a midpoint |
 | `disagreements` | array | `{resource, ours, theirs, why}` for every item where our method differs from the tracker's; `[]` when none |
+
+The gate also refuses: an item whose resource is in a counted finding's `affected`
+list but which is not linked to that finding (the same saving would count twice);
+the same resource in two unmatched open rows; a verified `done` item still linked to
+a finding we count as remaining; and a `keep` item linked to one of our rows without
+a matching disagreement.
 
 ## The one hard rule (enforced by `check-cost.sh`)
 

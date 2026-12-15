@@ -30,8 +30,12 @@ ERRS=$(jq -r --slurpfile f "$F" '
   def amt: (.tracker_monthly_usd // 0);
   $f[0] as $run
   | ($run.summary.savings_build_up // null) as $bu
-  | ([$run.findings[] | select((.savings_range // null) != null and (.double_count_of // null) == null)
-      | {key: .id, value: .savings_range.stretch}] | from_entries) as $counted
+  | [$run.findings[] | select((.savings_range // null) != null and (.double_count_of // null) == null)] as $rows
+  | ([$rows[] | {key: .id, value: .savings_range.stretch}] | from_entries) as $counted
+  | ([$rows[] | select(.decision != null and .decision.status == "open") | {key: .id, value: true}] | from_entries) as $undecided
+  # Every resource a counted row already covers, lower-cased, to the ids of those rows.
+  | (reduce ($rows[] | .id as $id | (.affected // [])[] | (if type == "object" then (.id // .name // .resource) else . end)
+             | select(type == "string") | ascii_downcase | {r: ., id: $id}) as $x ({}; .[$x.r] += [$x.id])) as $covered
   | . as $t
   | [ (if .schema != "scoutflo-cost-tracker/v1" then "schema must be scoutflo-cost-tracker/v1" else empty end),
       (if (.source | text) | not then "source names the tracker file" else empty end),
@@ -49,12 +53,21 @@ ERRS=$(jq -r --slurpfile f "$F" '
           (if .label != "done" and .label != "done-not-applied" and .verified then "\($w): verified applies only to a done or done-not-applied item" else empty end),
           (if .label == "done-not-applied" and (.verified | not) then "\($w): done-not-applied is a live finding, so verified must be true" else empty end),
           (if .our_finding != null and ($counted | has($i.our_finding) | not) then "\($w): our_finding \(.our_finding) is not a counted row with a savings range in findings.json" else empty end),
+          ((($i.resource // "") | ascii_downcase) as $r
+           | (if ($covered[$r] // []) != [] and (($covered[$r] | index($i.our_finding)) == null)
+              then "\($w): this resource is in our counted row(s) \($covered[$r] | join(", ")); set our_finding to one of them so the saving counts once" else empty end)),
+          (if .label == "done" and .verified and .our_finding != null then "\($w): verified done but still linked to \(.our_finding), which we count as remaining; drop that row from the findings or label the item done-not-applied" else empty end),
+          (if .label == "keep" and .our_finding != null and ([$t.disagreements[]? | select((.resource // "" | ascii_downcase) == ($i.resource | ascii_downcase))] | length) == 0
+           then "\($w): the team keeps a resource we propose to change (\(.our_finding)); record it under disagreements" else empty end),
           (if (.confirmed | type) != "boolean" then "\($w): confirmed is true or false" else empty end),
           (if .confirmed and .label != "open" then "\($w): only an open item can be owner-confirmed extra" else empty end),
           (if (.extra_monthly_usd | num) | not then "\($w): extra_monthly_usd is a number" else empty end),
           (if .label != "open" and (.extra_monthly_usd // 0) != 0 then "\($w): only an open item adds extra; this one is \(.label)" else empty end),
           (if (.extra_monthly_usd // 0) < 0 or (.extra_monthly_usd // 0) > amt + 0.01 then "\($w): extra must be between 0 and the tracker figure" else empty end),
           (if .label == "open" and .our_finding == null and (near(.extra_monthly_usd // 0; amt) | not) then "\($w): an open item with no matching row of ours adds its whole tracker figure" else empty end) ),
+      # The same resource twice among unmatched open items would add its figure twice.
+      ( [.items[]? | select(.label == "open" and .our_finding == null) | .resource | ascii_downcase] | group_by(.)[] | select(length > 1)
+        | "resource \(.[0]) appears in \(length) open tracker rows; merge them into one item so it counts once" ),
       # The larger counts once: per matched row, the open items add only what exceeds its stretch.
       ( [.items[]? | select(.label == "open" and .our_finding != null)] | group_by(.our_finding)[]
         | .[0].our_finding as $id
@@ -71,13 +84,16 @@ ERRS=$(jq -r --slurpfile f "$F" '
       (if (near($t.totals.done_verified // -1; [$t.items[]? | select(.label == "done" and .verified) | amt] | add // 0)) | not then "totals.done_verified does not equal its rows" else empty end),
       ([$t.items[]? | select(.confirmed) | .extra_monthly_usd // 0] | add // 0) as $c
       | ([$t.items[]? | select(.confirmed | not) | .extra_monthly_usd // 0] | add // 0) as $p
+      # Pending extra counts at half in realistic, except on a row still waiting on an open
+      # decision, which counts 0 in realistic (the field-method rule).
+      | ([$t.items[]? | select((.confirmed | not) and (.our_finding == null or ($undecided[.our_finding] | not))) | .extra_monthly_usd // 0] | add // 0) as $ph
       | ( (if (near($t.extra.confirmed // -1; $c) and near($t.extra.pending // -1; $p)) | not then "extra.confirmed/pending must be \($c)/\($p), the sums of the items" else empty end),
           (if $bu == null then "findings.json has no savings_build_up to combine with"
            else
              ($t.combined_range // {}) as $r
              | (if $r.rule != "ours-plus-tracker-extra" then "combined_range.rule must be ours-plus-tracker-extra" else empty end),
-               (if (near($r.low // -1; $bu.low + $c) and near($r.realistic // -1; $bu.realistic + $c + $p / 2) and near($r.stretch // -1; $bu.stretch + $c + $p)) | not
-                then "combined_range must be low \($bu.low + $c), realistic \($bu.realistic + $c + $p / 2), stretch \($bu.stretch + $c + $p): our build-up plus confirmed extra in every case and pending extra at half (realistic) and in full (stretch)" else empty end)
+               (if (near($r.low // -1; $bu.low + $c) and near($r.realistic // -1; $bu.realistic + $c + $ph / 2) and near($r.stretch // -1; $bu.stretch + $c + $p)) | not
+                then "combined_range must be low \($bu.low + $c), realistic \($bu.realistic + $c + $ph / 2), stretch \($bu.stretch + $c + $p): our build-up plus confirmed extra in every case, pending extra at half in realistic (0 where our row waits on an open decision) and in full in stretch" else empty end)
            end) ),
       (if (.disagreements | type) != "array" then "disagreements must be an array ([] when none)" else empty end),
       ( .disagreements[]? | select(((.resource|text) and (.ours|text) and (.theirs|text) and (.why|text)) | not) | "each disagreement names resource, ours, theirs and why" )

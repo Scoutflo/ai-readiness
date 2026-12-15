@@ -190,13 +190,25 @@ def derived_tables(doc):
 def tracker_table(doc, tc):
     """The customer's tracker beside our findings. Re-checks the combined range it prints."""
     bu = (doc.get("summary") or {}).get("savings_build_up") or {}
-    items = tc.get("items") or []
+    items = tc.get("items")
+    if not isinstance(items, list):
+        raise Refuse("tracker-comparison.json items must be a list; run check-tracker.sh")
+    for i in items:
+        if not isinstance(i, dict) or i.get("label") not in LABEL or not isinstance(i.get("resource"), str):
+            raise Refuse("a tracker item has no valid label or resource; run check-tracker.sh")
+        for k in ("tracker_monthly_usd", "extra_monthly_usd"):
+            if i.get(k) is not None and num(i.get(k)) is None:
+                raise Refuse("tracker item %r: %s is not a number; run check-tracker.sh" % (i.get("resource"), k))
     if tc.get("findings_run_date") != doc.get("run_date"):
         raise Refuse("tracker-comparison.json belongs to run %s, not %s; run check-tracker.sh"
                      % (tc.get("findings_run_date"), doc.get("run_date")))
+    undecided = {f.get("id") for f in doc.get("findings") or []
+                 if isinstance(f.get("decision"), dict) and f["decision"].get("status") == "open"}
     c = sum(num(i.get("extra_monthly_usd")) or 0 for i in items if i.get("confirmed"))
     p = sum(num(i.get("extra_monthly_usd")) or 0 for i in items if not i.get("confirmed"))
-    want = {"low": (num(bu.get("low")) or 0) + c, "realistic": (num(bu.get("realistic")) or 0) + c + p / 2,
+    ph = sum(num(i.get("extra_monthly_usd")) or 0 for i in items
+             if not i.get("confirmed") and i.get("our_finding") not in undecided)
+    want = {"low": (num(bu.get("low")) or 0) + c, "realistic": (num(bu.get("realistic")) or 0) + c + ph / 2,
             "stretch": (num(bu.get("stretch")) or 0) + c + p}
     cr = tc.get("combined_range") or {}
     for k, v in want.items():
@@ -211,7 +223,13 @@ def tracker_table(doc, tc):
                      i.get("tracker_status"), LABEL.get(i.get("label"), i.get("label")) + ("" if i.get("label") != "done" or i.get("verified") else " (claimed, not checked)"),
                      i.get("live") or "", i.get("our_finding") or "", i.get("extra_monthly_usd"),
                      "yes" if i.get("confirmed") else "no", i.get("note") or ""])
-    tot = tc.get("totals") or {}
+    # Every total printed here is computed from the items, never taken as typed.
+    amt = lambda pred: sum(num(i.get("tracker_monthly_usd")) or 0 for i in items if pred(i))
+    tot = {"done": amt(lambda i: i["label"] == "done"),
+           "done_verified": amt(lambda i: i["label"] == "done" and i.get("verified") is True),
+           "done_not_applied": amt(lambda i: i["label"] == "done-not-applied"),
+           "open": amt(lambda i: i["label"] == "open"),
+           "counts": {k.replace("-", "_"): len([i for i in items if i["label"] == k]) for k in LABEL}}
     rows.append(["Totals", "", "Done since (verified)", tot.get("done_verified"), "", "", "", "", None, "", ""])
     rows.append(["", "", "Marked done, not applied", tot.get("done_not_applied"), "", "", "", "", None, "", ""])
     rows.append(["", "", "Still open", tot.get("open"), "", "", "", "", None, "", ""])
@@ -222,7 +240,7 @@ def tracker_table(doc, tc):
     for d in tc.get("disagreements") or []:
         rows.append(["Disagreement", d.get("resource"), "Ours: %s" % d.get("ours"), None, "Theirs: %s" % d.get("theirs"),
                      "", "", "", None, "", d.get("why")])
-    return rows, want
+    return rows, want, tot
 
 
 # ---------------------------------------------------------------- CSV
@@ -551,9 +569,8 @@ def write_pdf(path, doc, tables, tracker=None):
         p.para("Indicative, list price, before your discounts (not in the totals): %s a month." % money(s.get("indicative_monthly_usd")), 8.5)
 
     if tracker:
-        tc, want = tracker
-        tot = tc.get("totals") or {}
-        cnt = tot.get("counts") or {}
+        tc, want, tot = tracker
+        cnt = tot["counts"]
         p.heading("With your own tracker (%s)" % tc.get("source", ""))
         p.para("Combined remaining potential, counting each saving once: low %s, realistic %s, stretch %s a month."
                % (money(want["low"]), money(want["realistic"]), money(want["stretch"])), 9.5, True)
@@ -625,8 +642,8 @@ def cmd_write(run_dir):
             tc = json.load(fh, parse_constant=no_constant)
         if tc.get("schema") != "scoutflo-cost-tracker/v1":
             raise Refuse("tracker-comparison.json is not scoutflo-cost-tracker/v1")
-        tables["tracker-comparison"], want = tracker_table(doc, tc)
-        tracker = (tc, want)
+        tables["tracker-comparison"], want, tot = tracker_table(doc, tc)
+        tracker = (tc, want, tot)
     os.makedirs(sheets_dir, exist_ok=True)
     for slug, _ in DERIVED:
         write_csv(os.path.join(sheets_dir, slug + ".csv"), tables[slug])
@@ -852,7 +869,7 @@ def main(argv):
     except Refuse as e:
         sys.stderr.write("cost-workbook: refused: %s\n" % e)
         return 2
-    except (OSError, ValueError, KeyError, IndexError, AttributeError, OverflowError, csv.Error,
+    except (OSError, ValueError, KeyError, IndexError, AttributeError, OverflowError, TypeError, csv.Error,
             zipfile.BadZipFile, ET.ParseError) as e:
         sys.stderr.write("cost-workbook: failed: %s: %s\n" % (type(e).__name__, e))
         return 1

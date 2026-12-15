@@ -527,6 +527,8 @@ mkdir -p "$OUT"
 jq -e '.schema=="scoutflo-cost/v1" and (.findings|type=="array") and .summary' "$OUT/findings.json" >/dev/null && echo "findings.json valid"
 grep -q '^# ' "$OUT/report.md" && echo "report.md present"
 # Money-integrity + schema gate (NOT check-report.sh — this is a ranked-savings report):
+# A failed gate below stops this block; never leave an earlier workbook beside new findings.
+rm -f "$OUT/cost-workbook.xlsx" "$OUT/cost-summary.pdf"
 sh "${CLAUDE_PLUGIN_ROOT}/report-standard/check-cost.sh" "$OUT/findings.json"
 # The customer's tracker comparison, when one was made, must tie out before it is shown.
 if [ -f "$OUT/tracker-comparison.json" ]; then
@@ -559,10 +561,11 @@ tracker comparison, the workbook adds a "Tracker comparison" sheet and the page-
 summary adds the combined range, what is already done and what was marked done
 but not applied.
 
-**The asks.** Write `asks.md` in the run folder from
-[the asks templates](references/asks.md): the tracker comparison message, the
-commitment questions when a saving waits on a commitment, the reliability risks,
-the decisions and owners, and the review-call agenda. Fill every number from
+**The asks.** Keep `asks.md` in the run folder, filled from
+[the asks templates](references/asks.md) as each need appears: the day-one
+questions in Phase 1, a reliability risk as soon as it is found, and at freeze the
+tracker comparison message, the commitment questions when a saving waits on a
+commitment, the decisions and owners, and the review-call agenda. Fill every number from
 `findings.json` and `tracker-comparison.json`. They are drafts: the operator sends
 them, never this skill.
 
