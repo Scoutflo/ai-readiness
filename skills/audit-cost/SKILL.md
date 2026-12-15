@@ -239,7 +239,12 @@ Before the deep reads, ask the customer four questions and record each answer, o
    owners, decisions and dates, and do not re-report its work as new. Never copy
    its dollar figures as native savings. Check every item it marks done against
    the live estate and list "marked done, still present" on its own line, with
-   the resource and what you saw.
+   the resource and what you saw. When it arrives as a spreadsheet, read it with
+   `python3 "${CLAUDE_PLUGIN_ROOT}/report-standard/cost-workbook.py" read-tracker <file.xlsx|file.csv>`:
+   it prints each sheet's rows under loose headers (resource or ID, action,
+   $/month, date, status), lists sheets with no resource column as context, and
+   reads saved cell values only, never formulas. Ask for `.xlsx` or `.csv` if they
+   send another format, and quote any warning it prints.
 2. **Every account or project that bills them.** Audit the ones in scope and list
    each other one with its billed spend as unassessed (COST-AWS-026 for AWS).
    An account the customer did not mention is still spend; it is never silently
@@ -516,17 +521,35 @@ jq -e '.schema=="scoutflo-cost/v1" and (.findings|type=="array") and .summary' "
 grep -q '^# ' "$OUT/report.md" && echo "report.md present"
 # Money-integrity + schema gate (NOT check-report.sh — this is a ranked-savings report):
 sh "${CLAUDE_PLUGIN_ROOT}/report-standard/check-cost.sh" "$OUT/findings.json"
+# Finance workbook + one-page summary from findings.json and sheets/*.csv (see below).
+if command -v python3 >/dev/null 2>&1; then
+  python3 "${CLAUDE_PLUGIN_ROOT}/report-standard/cost-workbook.py" write "$OUT" \
+    || echo "workbook not written (reason above); findings.json, report.md and sheets/*.csv are complete"
+else
+  echo "workbook not written: python3 not found; findings.json and report.md are complete"
+fi
 # Retain the run evidence, but do not select this completed run for the next audit.
 if [ -n "${COST_RUN_ID:-}" ] && [ -f "$BASE/active-run" ] && [ "$(cat "$BASE/active-run")" = "$COST_RUN_ID" ]; then
   rm "$BASE/active-run"
 fi
 ```
 
+**The finance workbook and the one-page summary.** While reading, write each
+inventory you collected as one CSV in `$OUT/sheets/` with the columns in
+[the workbook reference](references/workbook.md) (servers, EKS workloads, disks,
+buckets, databases, log groups, image repositories, functions, provider advisor
+results). After `check-cost.sh` passes, the writer adds the derived sheets as CSVs
+(priority plan, findings, savings build-up, coverage, decisions pending,
+reliability risks) and renders `cost-workbook.xlsx` and `cost-summary.pdf` from
+`findings.json` and those CSVs. The CSVs stay the source and the fallback: when
+`python3` is missing or the writer refuses, the run is still complete, and the
+completion message says so. The Phase 4 block above runs the writer.
+
 Append one line to `$(dirname "$OUT")/history.jsonl` (date, `opportunities_total`, `monthly_savings_identified_usd`), replacing any line for the same date **within that target's ledger**. Never a single flat `cost/history.jsonl` across targets: same-date replacement would keep only the last target audited and drop the rest without an error.
 
 ## Phase 5: Run-completion message
 
-Close with: the savings headline (`Potential savings ~$X/mo (~$Y/yr) across N priced + M presence-fact opportunities`), the single biggest lever, the **absolute** report path, and the OS open command. Then the leak-safe Slack brief if configured (titles + totals only, never a resource id or dollar-bearing evidence line). If the whole run was gated out, there is no completion message — the gate's guidance stands.
+Close with: the savings headline (`Potential savings ~$X/mo (~$Y/yr) across N priced + M presence-fact opportunities`), the single biggest lever, the **absolute** report path, the workbook and one-page summary paths (or why they were not written), and the OS open command. Then the leak-safe Slack brief if configured (titles + totals only, never a resource id or dollar-bearing evidence line). If the whole run was gated out, there is no completion message — the gate's guidance stands.
 
 ## Metadata Load (v0.1.68+)
 

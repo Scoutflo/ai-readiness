@@ -2,6 +2,8 @@
 
 This repo is a Claude Code plugin: skills, reference docs, and templates only. There is no application code and none may be added; a feature that needs a written-and-maintained program is out of scope by design.
 
+**One recorded exception (approved by the maintainer on 2026-12-11):** `report-standard/cost-workbook.py` renders the `audit-cost` workbook (`cost-workbook.xlsx`) and one-page summary (`cost-summary.pdf`) from `findings.json` and the run's CSVs, and reads a customer's own cost tracker. It must stay within these limits: Python 3 standard library only (no installed dependency); it reads and writes local files only; the CSVs in `sheets/` stay the source and the fallback, so a missing `python3` never fails an audit; it writes values, never formulas; and it is tested in CI on synthetic fixtures only (`tests/test-cost-workbook.sh`). Any other program, or any widening of this one, still needs approval first.
+
 ## Commands
 
 Run the repository gates from the repo root:
