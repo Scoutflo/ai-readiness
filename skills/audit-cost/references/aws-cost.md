@@ -97,10 +97,11 @@ Targeting these at `ap-south-2` hits a non-existent endpoint and fails. **Comput
 | COST-AWS-042 … 048 | Disks, snapshots and S3: per-filesystem fullness, gp3 above baseline, image-owned snapshots, old versions, incomplete uploads, small objects, request and KMS charges | See [aws-cost-storage.md](aws-cost-storage.md) | Measured or estimated; old versions are lower bounds |
 | COST-AWS-049 … 053 | Databases, caches and CloudWatch: I/O share, database shape, support-end calendar, log groups, metrics and alarms | See [aws-cost-data.md](aws-cost-data.md) | Measured; support-end surcharges are negative rows |
 | COST-AWS-054 … 058 | Security services (behind security sign-off), cross-zone transfer, flow-log attribution, fixed network charges, small services | See [aws-cost-platform.md](aws-cost-platform.md) | Measured or estimated; security rows are open decisions |
+| COST-AWS-059, 060 | Detailed exports: CUR 2.0, FOCUS or legacy CUR present and current (preferred over Cost Explorer for per-resource and amortised cost); EKS split cost allocation data | See [aws-cost-billing.md](aws-cost-billing.md) | Presence facts; imported export figures are measured |
 
 ## 4. Doctor-probe dependency (which cost scope each check needs)
 
-`audit-cost`'s doctor gate runs one cheap read-only cost-permission probe per configured provider and writes a matrix row. A **missing cost scope EXCLUDES the affected check(s) with the doctor's stated reason** — it never fails the run and never guesses a value. Read the row this run wrote:
+`audit-cost` runs `report-standard/cost-preflight.sh` once per AWS target before the cost phase. It makes one cheap read per IAM action group and says PASS, DENIED, NOT-ENROLLED, NEEDS-SUPPORT-PLAN, NOT-IN-ORG, SKIPPED or ERROR for each, decided by the AWS error code and never by message text. A row that is not PASS **EXCLUDES the checks in its Blocks column with that result as the reason** — it never fails the run and never guesses a value. Doctor's single `cost-permissions` row stays as the cheap default; `doctor.sh --cost-preflight` shows the same matrix as rows. The block below reads doctor's row when the preflight was not run:
 
 ```bash
 set -eu
@@ -297,14 +298,22 @@ aws_cli() {
 AWS_ID=$(aws_cli sts get-caller-identity --output json) || { echo "AWS identity read failed; stop"; exit 1; }
 printf '%s' "$AWS_ID" | jq -e --arg expected "$AWS_ACCOUNT_CFG" '.Account and .Arn and ($expected == "" or .Account == $expected)' >/dev/null || { echo "AWS identity differs from aws.account_id or is incomplete; stop"; exit 1; }
 printf '%s' "$AWS_ID" | jq -r --arg label "$AWS_LABEL" --arg region "$AWS_REGION_CFG" '"aws target=\($label) region=\($region) account=\(.Account) principal=\(.Arn)"'
-aws_cli compute-optimizer get-idle-recommendations --output json \
-  | jq '[.idleRecommendations[]? | select(.finding != "Active") | {
+# Capture first, then parse: a denied or failed read must say unknown, never look like "no idle resources".
+if IDLE=$(aws_cli compute-optimizer get-idle-recommendations --output json 2>/dev/null) \
+   && printf '%s' "$IDLE" | jq -e 'type == "object"' >/dev/null 2>&1; then
+  printf '%s' "$IDLE" | jq -e '(.nextToken // null) == null' >/dev/null 2>&1 \
+    || echo "COST-AWS-007 partial: get-idle-recommendations returned more pages than this read; figures are a lower bound" >&2
+  printf '%s' "$IDLE" | jq '[.idleRecommendations[]? | select(.finding == "Idle" or .finding == "Unattached" or .finding == "Unused") | {
       resource: .resourceArn, id: .resourceId, type: .resourceType, finding: .finding,
       summary: (.findingDescription // null),
-      estimated_monthly_savings_usd: (.savingsOpportunity.estimatedMonthlySavings.value // null)}]' 2>/dev/null || true
+      estimated_monthly_savings_usd: (.savingsOpportunity.estimatedMonthlySavings.value // null),
+      after_discounts_usd: (.savingsOpportunityAfterDiscounts.estimatedMonthlySavings.value // null)}]'
+else
+  echo "COST-AWS-007 unknown: compute-optimizer get-idle-recommendations failed (not enrolled, denied or unreachable); idle resources were not assessed"
+fi
 ```
 
-**Expected:** one entry per resource Compute Optimizer classifies idle (`finding` is `Idle`; `Active` = not idle), with `resourceType` (`EC2Instance`, `AutoScalingGroup`, `EBSVolume`, `ECSService`, `RDSDBInstance`) and its own `estimatedMonthlySavings.value`. Copy verbatim; omit when `null`. A failure means AWS confirms specific resources are idle and gives its own monthly cost of keeping them.
+**Expected:** one entry per resource Compute Optimizer classifies `Idle`, `Unattached` or `Unused`, with its `resourceType` (EC2 instances, Auto Scaling groups, EBS volumes, ECS services, RDS, NAT gateways, DynamoDB tables, ElastiCache, MemoryDB, DocumentDB, WorkSpaces and SageMaker endpoints; the current list is row S1.9 of [aws-cost-sources.md](aws-cost-sources.md)) and its own `estimatedMonthlySavings.value`. Where the account has commitments, prefer `after_discounts_usd` (what the bill actually loses). A line that says `unknown` is a coverage gap, never a clean result. Copy verbatim; omit when `null`. A failure means AWS confirms specific resources are idle and gives its own monthly cost of keeping them.
 
 ## 8. Savings Plans / RI commitments (COST-AWS-008 … 012)
 
@@ -845,7 +854,7 @@ This catalog is read-only. The following mutating verbs must **never** run under
 
 If any recommendation warrants action, the finding's remediation pointer sends the reader to `setup-aws#plan-cost-optimizations`; the audit itself never changes a live resource, not even a "harmless" gp3 conversion or snapshot deletion.
 
-## 17. Per-area files (COST-AWS-028 … 058)
+## 17. Per-area files (COST-AWS-028 … 060)
 
 The field method splits the newer checks by area, so a reader opens only the
 area being researched. Each file carries its blocks, the IAM actions, what a
@@ -854,11 +863,12 @@ configured target exactly as this file does, and test 31 runs them all.
 
 | Area (SKILL.md scope table) | File |
 | --- | --- |
-| 1, 11, 12, 13 Billing, governance, own platform, business view | [aws-cost-billing.md](aws-cost-billing.md) |
+| 1, 11, 12, 13 Billing, governance, own platform, business view, detailed exports | [aws-cost-billing.md](aws-cost-billing.md) |
 | 2, 3 Servers and EKS capacity | [aws-cost-compute.md](aws-cost-compute.md), plus [kubernetes-cost.md](kubernetes-cost.md) COST-K8S-012 … 017 |
 | 4, 5 Disks, snapshots, S3 | [aws-cost-storage.md](aws-cost-storage.md) |
 | 6, 7 Databases, caches, CloudWatch | [aws-cost-data.md](aws-cost-data.md) |
 | 8, 9, 10 Security services, network, small services | [aws-cost-platform.md](aws-cost-platform.md) |
+| Dated facts (dates, prices, eligibility) for every area | [aws-cost-sources.md](aws-cost-sources.md) |
 
 ## 18. Standing limits (print them in every report)
 
@@ -943,6 +953,14 @@ customer sends us the final line:
 4. Apply: attach the policy to the read role we use (their change, their console or CLI).
 5. Rollback, kept with the request: detach and delete the policy.
 6. Expected line to send back: `PASS cost-read policy <sha256> validated, simulated, attached, ends <date>`.
+
+After the policy is attached, run
+`report-standard/cost-preflight.sh --out <run_dir>` to confirm every read on the
+list, so a denial never turns up mid-audit. Its CSV becomes the workbook's "Read
+preflight" sheet. Keep its read list in step with this section. For a CUR 2.0 or
+FOCUS export (COST-AWS-059) add `s3:ListBucket` on the export bucket (partition
+names only; `s3:GetObject` stays denied); a bucket in another account must also
+allow the list in its bucket policy.
 
 Billing-console pages that need the root user or a payer account are listed
 as a standing limit (section 18), not requested.

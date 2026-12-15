@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.1.261
+
+`audit-cost` finishes the field-method upgrade in one release:
+
+- **Read preflight.** `report-standard/cost-preflight.sh` (also `doctor --cost-preflight`)
+  runs each read the AWS cost audit needs once and prints a PASS / DENIED / NOT-ENROLLED /
+  NEEDS-SUPPORT-PLAN / NOT-IN-ORG / ERROR matrix, decided by the AWS error code, with the
+  checks each miss blocks. It writes a "Read preflight" sheet into the cost workbook, and
+  each miss is recorded on the Coverage sheet. Doctor's default run is unchanged (Cost
+  Explorer reads are billed, so the preflight is opt-in there).
+- **Detailed exports first (COST-AWS-059, 060).** CUR 2.0, FOCUS and legacy CUR exports and
+  EKS split cost allocation data are detected read-only. A current export becomes the
+  preferred source for per-resource and amortised cost through a customer-run query whose
+  result is imported; Cost Explorer is the fallback.
+- **Every cloud.** The field method (ranges, labels, commitment timing, tie-out to the billed
+  total, coverage, export detection, tracker comparison, freeze) now applies on GCP, Azure
+  and Kubernetes. New read-only checks COST-GCP-041 to 043 (commitment end dates, billing and
+  FOCUS export detection, dry-run tie-out with customer-run SQL) and COST-AZ-026 to 028
+  (reservation and savings-plan end dates, Cost Management exports including FOCUS,
+  last-month billed total).
+- **Dated facts.** `references/aws-cost-sources.md` lists the AWS cost facts the checks rely
+  on (support-end calendars and surcharges, Database Savings Plans eligibility, CUR 2.0 and
+  FOCUS 1.2, EKS split cost, Storage Lens, reseller visibility, the billing MCP server,
+  open-source check lists), each with its page and read date; checks re-read the page at
+  run time.
+- **Fixes.** COST-AWS-036 now finds memory under every dimension set the CloudWatch agent
+  publishes; before, a host with extra dimensions read as "memory not measured".
+  COST-AWS-007 says `unknown` when the idle read is denied instead of printing an empty
+  list, and keeps `Unattached` and `Unused` findings. Log-class and adaptive-volume
+  (`gp3a`, `io2a`) names follow AWS's December 2026 changes.
+- **Savings ledger, design only.** `report-standard/savings-ledger.md` fixes the shape of a
+  promised-against-realised record for monthly re-runs. Nothing writes it yet.
+
 ## 0.1.260
 
 `audit-cost` compares the customer's own cost tracker with its findings. Each

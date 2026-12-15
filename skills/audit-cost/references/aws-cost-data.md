@@ -247,7 +247,9 @@ enters extended support within the next two quarters is a coming cost increase:
 a negative row with its date, and an upgrade decision in Decisions Pending (for
 example, ElastiCache for Redis OSS 6 was due to leave standard support on
 31 January 2027; verify the date at run time). No engine near its date is a
-clean result, written down.
+clean result, written down. The calendars and surcharges as read on the last
+research date, each with its URL, are in section 8 of
+[aws-cost-sources.md](aws-cost-sources.md); re-read each page at run time.
 
 ## 6. Log groups (COST-AWS-052)
 
@@ -316,9 +318,13 @@ fi
 **Expected and what it means.** Groups that never expire keep growing storage;
 propose a retention that honours the recorded rule (the `gate`). The top
 ingesters are where filtering at source or sending bulk logs to S3 saves most.
-The Infrequent Access class costs less to ingest but supports fewer features
-(it is queried through Logs Insights; check AWS's current list of what it
-lacks, such as metric filters and live tail, before proposing it). In the
+The Infrequent Access class (renamed Essentials; from December 2026 the read
+APIs return `ESSENTIALS` instead of `INFREQUENT_ACCESS` in `logGroupClass`, so
+match both) costs less to ingest but supports fewer features, and a group's class
+cannot change after creation: the move is a new group. Check AWS's current list of
+what it lacks (row S1.22 of [aws-cost-sources.md](aws-cost-sources.md)) before
+proposing it. Account-level intelligent tiering of stored logs (S1.21) is the
+other lever. In the
 field 235 groups never expired.
 
 ## 7. Metrics and alarms (COST-AWS-053)

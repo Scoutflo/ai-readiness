@@ -978,11 +978,28 @@ PR; the live smoke against a real estate is a hard merge gate (`AGENTS.md`).
   re-checks the range it prints. Tracker dollars never enter the native totals or the
   build-up. `asks.md` is drafted from `skills/audit-cost/references/asks.md`; the skill
   never sends it.
+- **Read preflight and detailed exports (v0.1.261 and later):** `report-standard/cost-preflight.sh`
+  (run by audit-cost before the AWS cost phase, and by `doctor --cost-preflight`) makes one
+  read per cost IAM action group and decides PASS / DENIED / NOT-ENROLLED / NEEDS-SUPPORT-PLAN /
+  NOT-IN-ORG / SKIPPED / ERROR from the exit status and the AWS error code, never prose; it
+  writes `sheets/read-preflight.csv`, which the workbook adds as an extra sheet, and every
+  non-PASS row becomes `scope_coverage[].not_done`. COST-AWS-059/060 detect CUR 2.0, FOCUS
+  and legacy CUR exports and EKS split cost data read-only; an export, when current, is the
+  preferred source through a customer-run query imported into `sheets/` (the audit never
+  runs Athena or reads export objects), with Cost Explorer as the fallback.
+- **Savings ledger (design only, v0.1.261):** `report-standard/savings-ledger.md` fixes the
+  `scoutflo-cost-ledger/v1` shape. It reuses the field-method fields 0.1.257+ runs write and
+  proposes one new optional finding field, `resource_ids[]`, as its stable key; no skill
+  writes the ledger yet and no gate validates it.
 - **SSOT:** [report-standard/cost-schema.md](../report-standard/cost-schema.md);
   each provider's deep lane in `skills/audit-cost/references/<provider>-cost.md`.
 - **Guards:** `report-standard/check-cost.sh` (the money-integrity gate:
   schema, savings arithmetic, the never-invent rule) plus
-  `tests/test-check-cost.sh`; `tests/test-check-tracker.sh` (tracker comparison:
+  `tests/test-check-cost.sh`; `skills/doctor/tests/test-cost-read-preflight.sh` (read
+  preflight classification) and `tests/test-cost-preflight-redaction.sh` (no bucket name
+  in any output; a re-run replaces its own rows); `tests/test-audit-cost-cur-detect.sh` (exports, split cost,
+  denied read stays unknown); `tests/test-cost-aws-036-memory.sh` and
+  `tests/test-cost-aws-007-idle-blocked.sh`; `tests/test-check-tracker.sh` (tracker comparison:
   labels, live reads, counts once, computed range); `tests/test-cost-workbook.sh` (workbook, PDF,
   refusal, CSV formula neutralising, tracker reader); `ci/multi-target-consumer-check.sh` (the
   cost-analysis glob shape); selftest: the audit-cost stays-`scoutflo-cost/v1`

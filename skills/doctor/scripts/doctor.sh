@@ -2,7 +2,7 @@
 # doctor.sh -- read-only connection preflight for the Scoutflo SRE Toolkit.
 #
 # Usage:
-#   doctor.sh [--config FILE] [--out DIR] [--slack-test]
+#   doctor.sh [--config FILE] [--out DIR] [--slack-test] [--cost-preflight]
 #
 #   --config FILE   Config to read. Default: $HOME/.scoutflo/toolkit.yaml
 #                   (or $SCOUTFLO_CONFIG when set).
@@ -11,6 +11,12 @@
 #   --slack-test    Send the Slack webhook test post. Off by default because
 #                   it posts a visible message; pass it only after the user
 #                   has explicitly confirmed in the conversation.
+#   --cost-preflight  Also run the AWS cost-read preflight
+#                   (report-standard/cost-preflight.sh): one cheap read per
+#                   cost IAM action group, one `cost-read:<group>` row each.
+#                   Off by default: it makes about 25 reads, four of them
+#                   billed Cost Explorer requests. Its rows are pass or
+#                   skipped, never fail, so exit codes do not change.
 #
 # Output contract:
 #   stdout          One JSON object per line, one line per check:
@@ -49,11 +55,12 @@ CONFIG="${SCOUTFLO_CONFIG:-}"
 [ -n "$CONFIG" ] || CONFIG="$HOME/.scoutflo/toolkit.yaml"
 OUT_DIR=""
 SLACK_TEST=0
+COST_PREFLIGHT=0
 MAX_TIME="${CURL_MAX_TIME:-10}"  # seconds; example, tune to your network latency
 CONNECT_TIMEOUT="${CURL_CONNECT_TIMEOUT:-5}"  # seconds; example, tune to your network latency
 
 usage() {
-  echo "usage: doctor.sh [--config FILE] [--out DIR] [--slack-test]"
+  echo "usage: doctor.sh [--config FILE] [--out DIR] [--slack-test] [--cost-preflight]"
 }
 
 while [ $# -gt 0 ]; do
@@ -66,6 +73,8 @@ while [ $# -gt 0 ]; do
       OUT_DIR="$2"; shift 2 ;;
     --slack-test)
       SLACK_TEST=1; shift ;;
+    --cost-preflight)
+      COST_PREFLIGHT=1; shift ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -1897,6 +1906,34 @@ else
               row "$AWS_INT" cost-permissions yes "${AWS_ROLE_VAR:-none}" pass - "Only compute-optimizer:GetEnrollmentStatus completed successfully. Enrollment state, recommendation reads, Cost Explorer and Support access are not verified by this probe; audit-aws validates them per check"
             else
               row "$AWS_INT" cost-permissions yes "${AWS_ROLE_VAR:-none}" skipped - "compute-optimizer:GetEnrollmentStatus did not complete successfully; optional cost access is unverified. This probe does not test recommendation reads, Cost Explorer or Support; audit-aws records affected checks separately"
+            fi
+            # Opt-in cost-read preflight: one read per cost IAM action group, one
+            # informational row each. Never a fail row, so exit codes are unchanged.
+            if [ "$COST_PREFLIGHT" -eq 1 ]; then
+              if [ -z "$AWS_REGION_CFG" ]; then
+                row "$AWS_INT" cost-read-preflight yes "${AWS_ROLE_VAR:-none}" skipped - "aws.region is not set in toolkit.yaml; the cost-read preflight needs an explicit region"
+              else
+                CP_SCRIPT="$(cd "$(dirname "$0")/../../.." 2>/dev/null && pwd)/report-standard/cost-preflight.sh"
+                if [ ! -f "$CP_SCRIPT" ]; then
+                  row "$AWS_INT" cost-read-preflight yes "${AWS_ROLE_VAR:-none}" skipped - "report-standard/cost-preflight.sh not found; partial install? update the plugin"
+                else
+                  note "doctor: running ${AWS_INT} cost-read preflight (about 25 read-only calls)"
+                  CP_RC=0
+                  CP_OUT="$(sh "$CP_SCRIPT" --tsv --profile "$AWS_PROFILE_CFG" --region "$AWS_REGION_CFG" --account "$AWS_ACCOUNT" --label "$AWS_INT" 2>/dev/null)" || CP_RC=$?
+                  if [ "$CP_RC" -ne 0 ] || [ -z "$CP_OUT" ]; then
+                    row "$AWS_INT" cost-read-preflight yes "${AWS_ROLE_VAR:-none}" skipped - "the cost-read preflight did not run (exit ${CP_RC}); run it by hand: sh report-standard/cost-preflight.sh"
+                  else
+                    _tab="$(printf '\t')"
+                    while IFS="$_tab" read -r cp_c cp_r cp_e cp_g cp_a cp_b cp_t; do
+                      [ -n "$cp_c" ] || continue
+                      if [ "$cp_r" = PASS ]; then cp_res=pass; else cp_res=skipped; fi
+                      row "$AWS_INT" "cost-read:${cp_c}" yes "${AWS_ROLE_VAR:-none}" "$cp_res" - "${cp_r} (${cp_e}) ${cp_a} @ ${cp_g}; blocks ${cp_b}; ${cp_t}"
+                    done <<CP_ROWS
+${CP_OUT}
+CP_ROWS
+                  fi
+                fi
+              fi
             fi
           fi
           fi

@@ -78,6 +78,9 @@ One permanent ID per check; IDs never change or get reused. "Savings figure" is 
 | COST-GCP-038 | **Reasoning/thinking output** spend, the line teams rarely budget for | Export thinking/reasoning output SKUs as a share of total inference | None by itself — a budget-visibility finding; capping is a product decision |
 | COST-GCP-039 | A **larger model tier** serving work a smaller tier handles | Export per-model-tier spend + token volume per project | **Indicative** — published per-token delta between tiers, for the one tier step |
 | COST-GCP-040 | **Non-production discipline**: round-the-clock nonprod, premium tiers in nonprod, prod-sized nonprod | Export nonprod project spend + nonprod resource shapes vs their prod twins | **Indicative** for a schedule or tier change; presence fact for sizing parity |
+| COST-GCP-041 | Commitments and their end dates: resource-based CUDs per region, spend-based CUDs on the billing account (section 14) | `gcloud compute commitments list`; Consumer Procurement `billingAccounts.orders` GET | None (presence fact); sets `timing` `behind-commitment` with the end date on covered savings |
+| COST-GCP-042 | Which billing exports exist (standard, detailed, pricing, FOCUS) and how fresh (section 14) | `bq ls`, `bq show` (metadata only, no query job) | None (coverage fact) |
+| COST-GCP-043 | Billed total for the last invoice month and the commitment cash split: the tie-out denominator (section 14) | `bq query --dry_run` (size only); the query itself is customer-run | None itself; the returned net total is `measured` and sets `observed_monthly_spend` |
 
 ## 3. Conventions
 
@@ -1406,8 +1409,369 @@ Any of these in an audit transcript is a lane violation, whatever the justificat
 - `gcloud compute disks delete|resize|snapshot`, `gcloud compute snapshots delete`, `gcloud compute images delete`.
 - `gcloud compute addresses delete|release`.
 - `gcloud compute commitments create|update` — **purchasing a committed-use discount spends money**; COST-GCP-007 is advisory only.
+- Consumer Procurement `billingAccounts.orders` `place`, `modify` or `cancel` — they buy or change a spend-based commitment. COST-GCP-041 only lists orders with `GET`.
 - `gcloud sql instances patch|delete|restart`, any Cloud SQL tier change.
 - `gcloud container clusters resize|update|delete` and any node-pool mutation acting on a GKE cost recommendation.
 - `gcloud config set`, `gcloud config unset`, `gcloud config configurations activate|create` (mutates shared local gcloud state; the audit passes explicit `--project` instead), and `gcloud auth login|activate-service-account|application-default login|revoke`.
 - `gcloud billing accounts|projects link|unlink`, any budget or billing-account mutation; `bq` DDL/DML (`CREATE`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`) — COST-GCP-023 issues a read-only `SELECT` only.
 - Any POST to any webhook, including a smoke test; the toolkit Slack brief in the skill's final phase is the single exception and posts only to the brief webhook from `slack.webhook_env`.
+
+## 14. Field method on GCP (COST-GCP-041 to COST-GCP-043)
+
+The field method in [SKILL.md](../SKILL.md) ("Money integrity") and
+[cost-schema.md](../../../report-standard/cost-schema.md#field-method-toolkit_version-01257-and-later)
+is provider-agnostic: `check-cost.sh` validates `savings_range`, `figure_label`,
+`timing`, `decision`, `gate`, `double_count_of`, `scope_coverage`,
+`savings_build_up` and `revisions` the same way whatever the provider. This
+section says what each rule means on GCP. Sources were read on 2026-12-15 for this
+release; re-read them when the area is opened (SKILL.md "Research each area
+when you open it").
+
+### 14a. Ranges and figure labels
+
+| GCP figure | Label | Range rule |
+| --- | --- | --- |
+| Recommender `primaryImpact.costProjection.cost` (COST-GCP-001 … 010; the Active Assist cost recommenders), USD and `duration == "2592000s"` | `provider-quoted` | `single-figure` (low = realistic = stretch = the quoted figure). If the action waits on an owner's yes (stop a VM someone may need, buy a CUD), `open-decision` with realistic 0 |
+| Recommender figure in another currency or period | none in USD fields | Report in its own currency and period in the body; no `savings_range` in USD until the customer gives a conversion rate (SKILL.md "Currency and annual figures") |
+| Net spend from the Cloud Billing export (COST-GCP-023, 024, 028, 029, 031, 034, 043) | `measured` | Context, not a saving. A saving built from it (the committable floor in COST-GCP-031, a stopped VM's disk bill in COST-GCP-032) is `measured` when it is exactly a billed amount that stops, else `estimated` |
+| Published list price × billed usage (COST-GCP-025, 026, 027, 030, 033, 035 … 040) | `estimated` (with `indicative_source` and the price page read date) | `midpoint` when the move has a range (a class change saves between the low and high tier delta); an "up to X" is low 0, stretch X |
+| A CUD purchase (COST-GCP-007, 031) | `provider-quoted` or `estimated` as above | Always `open-decision` until finance decides; `gate` names the commitment owner. Purchases cannot be cancelled ([spend-based CUDs](https://docs.cloud.google.com/docs/cuds-spend-based), read 2026-12-15) |
+
+Use `single-figure` only for one quoted or measured number. Use `midpoint`
+whenever the figure is an estimate with a spread. Never widen a quoted figure
+into a range to make it look safer.
+
+### 14b. Timing: commitments and when cash moves
+
+A saving on usage that a commitment covers does not lower the bill until the
+commitment is resized or ends. GCP has three kinds:
+
+- **Resource-based CUDs** (per project, per region): `gcloud compute commitments list`
+  returns `startTimestamp`, `endTimestamp`, `plan` (`TWELVE_MONTH`,
+  `THIRTY_SIX_MONTH`), `status` (`NOT_YET_ACTIVE`, `ACTIVE`, `EXPIRED`), `type`,
+  `category` (`MACHINE`, `LICENSE`), `autoRenew` and `resources[]`
+  ([Commitment resource](https://docs.cloud.google.com/compute/docs/reference/rest/v1/regionCommitments), read 2026-12-15).
+- **Spend-based CUDs, including flexible commitments** (per billing account):
+  bought through the Cloud Commerce Consumer Procurement API. Its read is
+  `GET https://cloudcommerceconsumerprocurement.googleapis.com/v1/billingAccounts/<id>/orders`
+  (permission `consumerprocurement.orders.list`), and each line item carries
+  `lineItemInfo.subscription.startTime`, `endTime` and `autoRenewalEnabled`
+  ([orders.list](https://docs.cloud.google.com/marketplace/docs/reference/consumerprocurement/rest/v1/billingAccounts.orders/list),
+  [Order](https://docs.cloud.google.com/marketplace/docs/reference/consumerprocurement/rest/v1/billingAccounts.orders), read 2026-12-15).
+  The API does not cover resource-based commitments. The console's "Committed
+  use discounts (CUDs)" page shows both and has a CSV download; it needs Billing
+  Account Viewer ([view your commitments](https://docs.cloud.google.com/billing/docs/how-to/cuds-list-overview), read 2026-12-15).
+- **Sustained use discounts**: applied automatically, no term and no end date.
+  They show as credits of type `SUSTAINED_USAGE_DISCOUNT` in the export. They do
+  not hold a saving back; they shrink it (a resize also loses the discount on
+  the removed usage, so a list-price saving overstates the cash).
+
+Rules:
+
+- A rightsizing, idle or schedule saving on vCPU or memory that an `ACTIVE`
+  resource-based CUD covers in that region, or on spend that a spend-based CUD
+  covers, is `behind-commitment` until the end date; put the date in the
+  finding. Only usage above the commitment is `this-quarter` (COST-GCP-043
+  gives the split).
+- `autoRenew: true` (or `autoRenewalEnabled: true`) with no decision to switch it
+  off means the commitment does not end on its date: the row stays
+  `behind-commitment` with an open decision on renewal.
+- A saving that waits on a legacy system being switched off is
+  `behind-retirement`, with the retirement date the owner gave.
+- When the commitment cannot be read (`unknown` below), saving rows on covered
+  services are `behind-commitment` until the terms are known, as on AWS.
+
+### 14c. Tie-out: the billed total is the ceiling
+
+The billed total for the audited scope is the net cost (cost plus credits) for
+the last full invoice month from the Cloud Billing export (`invoice.month`,
+`cost`, `credits.amount`, `currency`; [standard export columns](https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/standard-usage), read 2026-12-15).
+It is `observed_monthly_spend` in the summary, with `source` naming the table.
+
+- `savings_build_up.stretch` never exceeds the billed spend of the services it
+  touches, and the build-up never exceeds the billed total in scope. A row that
+  would push past either is a double count or a wrong scope; fix the row.
+- Tax rows (`cost_type = 'tax'`) and adjustments are in the invoice total but
+  no action saves them. Show them in the tie-out and leave them out of the base
+  a saving is measured against.
+- A project the export bills but no check ran against is
+  `unassessed_monthly_spend` (COST-GCP-034), never silently inside the total.
+- Without an export, `observed_monthly_spend` is `null` with the reason; do not
+  substitute a console screenshot total unless the customer sends it, and then
+  label it `measured` with its source.
+
+### 14d. Coverage: the areas on GCP
+
+Each area gets one `scope_coverage` row. `deep` only when every sub-item listed
+has evidence this run; one missing makes it `partial`; `none` says why.
+
+| Area | Deep needs | Typical partial |
+| --- | --- | --- |
+| Billing and commitments | Export detected (COST-GCP-042), tie-out (COST-GCP-043), resource-based and spend-based commitments read with end dates (COST-GCP-041), projects outside config (COST-GCP-034) | Spend-based commitments `unknown` (no billing-account read) |
+| Compute | Recommender sweep in every zone and region (COST-GCP-001 … 003, 010), stopped VMs (032), uncommitted floor (031) | A zone list that failed, or Recommender excluded by the doctor |
+| Kubernetes (GKE) | Per-namespace spend from the detailed export (COST-GCP-024) joined to request ratios (COST-K8S-009), node pools (COST-K8S-010) | No detailed export, so ratios without spend |
+| Storage | Idle disks, images and snapshots (005, 006, 020, 022), bucket class and lifecycle (025), Filestore (030) | Bucket spend not split per bucket (standard export only) |
+| Databases | Cloud SQL idle and over-provisioned (008, 009) plus other database recommenders from the sweep | Cloud SQL Admin API disabled |
+| Network egress | Tier, NAT, forwarding rules and Networking SKU spend (026) | No per-SKU spend |
+| Logging and monitoring | Log buckets, sinks, exclusions and Logging SKU spend (027) | No spend split |
+| AI / ML | Inference SKUs (033, 035 … 039) | Only when the export shows inference spend |
+| Idle and non-production | Idle IPs (004, 021), non-production discipline (040) | Non-production projects not declared |
+
+Clean results are listed in `clean_results` ("no unattached disks", "no
+`EXPIRED` commitment still counted").
+
+### 14e. Billing-export detection (parity with AWS CUR/FOCUS)
+
+Detection reads metadata only: `bq ls` and `bq show` list datasets and tables
+and print a table's schema, size and last-modified time, with no query job.
+A query job is different: it runs in `BILLING_PROJECT`, needs
+`bigquery.jobs.create` there and bills the bytes it scans to that project;
+a `--dry_run` is not charged ([running queries](https://docs.cloud.google.com/bigquery/docs/running-queries), read 2026-12-15).
+So the audit prints the dry-run size, and a query that would bill is
+customer-run unless the read package lists `roles/bigquery.jobUser` on
+`BILLING_PROJECT` and the customer accepted that cost. The context queries in
+section 10 follow the same rule.
+
+Export flavours to look for:
+
+| Flavour | Where | Why it matters |
+| --- | --- | --- |
+| Standard usage cost, `gcp_billing_export_v1_<BILLING_ACCOUNT_ID>` | The configured `billing_bq_dataset` | Totals by project, service and SKU; no per-resource rows |
+| Detailed usage cost, `gcp_billing_export_resource_v1_<BILLING_ACCOUNT_ID>` | Same dataset | Per-resource rows and GKE cost allocation; needed for COST-GCP-024 and per-resource billed cost |
+| Pricing, `cloud_pricing_export` | Same dataset when enabled | The customer's own contract prices for estimates |
+| FOCUS, `gcp_billing_export_focus_<BILLING_ACCOUNT_ID>` | Its own dataset `gcp_billing_immutable_<BILLING_ACCOUNT_ID>_<location>` | Preview. `BilledCost`, `EffectiveCost`, `ListCost`, `ResourceId`, `SubAccountId`; no `CommitmentDiscountId` (commitment details are in `x_Credits`); two-year retention ([FOCUS export](https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/focus-export), read 2026-12-15) |
+
+Table names come from the standard-usage page above. The pricing table name
+is from the existing pricing-export docs and was not re-read this release.
+
+### 14f. Tracker comparison and the freeze
+
+Unchanged from [cost-schema.md](../../../report-standard/cost-schema.md#tracker-comparison-tracker-comparisonjson-0260-and-later):
+`tracker-comparison.json`, `check-tracker.sh` and the `revisions` freeze apply as
+written. On GCP, match a tracker row to a finding by the full resource name
+(`projects/<p>/zones/<z>/instances/<name>`, or `resource.global_name` from the
+detailed export), never by the short name alone: the same VM name exists in
+several projects and zones.
+
+### 14g. The blocks
+
+**Commitments and their end dates (COST-GCP-041).** Read-only. Prints each
+resource-based commitment, then the spend-based orders when the billing account
+can be read. A failed read prints `unknown`; it never reads as "no commitments".
+
+```bash
+set -eu
+# Resolve the CURRENT gcp target from toolkit.yaml through the shared enumerator — a single block,
+# or the SCOUTFLO_TARGET-selected item of a labeled list (no yq required). Never hand-typed: when
+# gcp: lists several projects there is no single gcp.project, and cloud spend belongs to exactly one
+# project, so picking one silently would attribute another project's bill to this report.
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+[ -f "$CFG" ] || { echo "missing $CFG; run /scoutflo:connect"; exit 1; }
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"
+GCP_KIND=$(sh "$TT" "$CFG" gcp kind); GCP_N=$(sh "$TT" "$CFG" gcp count)
+[ "${GCP_N:-0}" -ge 1 ] || { echo "no gcp target configured in $CFG; run /scoutflo:connect"; exit 1; }
+GCP_IDX=0
+if [ "$GCP_KIND" = seq ]; then
+  [ -n "${SCOUTFLO_TARGET:-}" ] || { echo "gcp in $CFG is a labeled list and cloud spend is per project, so this lane will not choose an entry for you: re-run it once per project with SCOUTFLO_TARGET=<label> set and its own SCOUTFLO_AUDIT_DIR. Labels: $(sh "$TT" "$CFG" gcp labels | tr '\n' ' ')"; exit 1; }
+  _i=0; GCP_IDX=-1
+  while [ "$_i" -lt "$GCP_N" ]; do [ "$(sh "$TT" "$CFG" gcp label "$_i")" = "$SCOUTFLO_TARGET" ] && { GCP_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ "$GCP_IDX" -ge 0 ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET} matches no gcp target in $CFG; labels: $(sh "$TT" "$CFG" gcp labels | tr '\n' ' ')"; exit 1; }
+fi
+GCP_LABEL=$(sh "$TT" "$CFG" gcp label "$GCP_IDX"); GCP_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" project)
+[ -n "$GCP_PROJECT" ] || { echo "gcp target '${GCP_LABEL:-?}' names no project in $CFG; run /scoutflo:connect"; exit 1; }
+export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+# Resource-based CUDs in this project, every region. Capture first: a denied read must not look empty.
+if C=$(gcloud compute commitments list --project "$GCP_PROJECT" --format=json 2>/dev/null); then
+  printf '%s' "$C" | jq -c '.[] | {name, region: (.region // "" | split("/") | last), status, plan, type, category,
+     start: .startTimestamp, end: .endTimestamp, autoRenew: (.autoRenew // false),
+     resources: [.resources[]? | {type, amount}]}'
+  printf '%s' "$C" | jq -r 'if length == 0 then "COST-GCP-041: no resource-based commitments in this project (read succeeded)" else empty end'
+else
+  echo "COST-GCP-041 unknown: compute.commitments.list denied or Compute API off; covered savings stay behind-commitment until the terms are known"
+fi
+# Spend-based CUDs live on the billing account, not the project. The token is fetched only here,
+# so a token failure makes just this part unknown; the resource-based read above has already run.
+BA=$(gcloud billing projects describe "$GCP_PROJECT" --format='value(billingAccountName)' 2>/dev/null || true)
+TOKEN=""
+if [ -n "$BA" ]; then
+  if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]; then
+    TOKEN=$(gcloud auth application-default print-access-token 2>/dev/null || true)
+  else
+    TOKEN=$(gcloud auth print-access-token 2>/dev/null || true)
+  fi
+fi
+if [ -z "$BA" ]; then
+  echo "COST-GCP-041 unknown: billing account not readable from this project; ask the billing admin for the 'Committed use discounts (CUDs)' page CSV"
+elif [ -z "$TOKEN" ]; then
+  echo "COST-GCP-041 unknown: no access token for the spend-based orders read; spend-based commitments not known"
+elif O=$(curl -fsS --max-time 30 -H "Authorization: Bearer ${TOKEN}" -H "x-goog-user-project: ${GCP_PROJECT}" \
+          "https://cloudcommerceconsumerprocurement.googleapis.com/v1/${BA}/orders?pageSize=200" 2>/dev/null) \
+     && printf '%s' "$O" | jq -e 'type == "object"' >/dev/null 2>&1; then
+  printf '%s' "$O" | jq -c '.orders[]? | {order: .name, display: .displayName, lines: [.lineItems[]? | {offer: .lineItemInfo.offer,
+     start: .lineItemInfo.subscription.startTime, end: .lineItemInfo.subscription.endTime,
+     autoRenew: .lineItemInfo.subscription.autoRenewalEnabled}]}'
+  printf '%s' "$O" | jq -r 'if ((.orders // []) | length) == 0 then "COST-GCP-041: no spend-based orders visible to this identity (it may lack consumerprocurement.orders.list on the billing account)" else empty end'
+  printf '%s' "$O" | jq -r 'if (.nextPageToken // "") != "" then "COST-GCP-041: more orders exist; page with pageToken before calling the list complete" else empty end'
+else
+  echo "COST-GCP-041 unknown: spend-based orders not readable (API disabled, no permission, or no quota project); ask the billing admin for the CUD page CSV"
+fi
+```
+
+**Which billing exports exist, and how fresh (COST-GCP-042).** Metadata only;
+no query job.
+
+```bash
+set -eu
+# Resolve the CURRENT gcp target from toolkit.yaml through the shared enumerator — a single block,
+# or the SCOUTFLO_TARGET-selected item of a labeled list (no yq required). Never hand-typed: when
+# gcp: lists several projects there is no single gcp.project, and cloud spend belongs to exactly one
+# project, so picking one silently would attribute another project's bill to this report.
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+[ -f "$CFG" ] || { echo "missing $CFG; run /scoutflo:connect"; exit 1; }
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"
+GCP_KIND=$(sh "$TT" "$CFG" gcp kind); GCP_N=$(sh "$TT" "$CFG" gcp count)
+[ "${GCP_N:-0}" -ge 1 ] || { echo "no gcp target configured in $CFG; run /scoutflo:connect"; exit 1; }
+GCP_IDX=0
+if [ "$GCP_KIND" = seq ]; then
+  [ -n "${SCOUTFLO_TARGET:-}" ] || { echo "gcp in $CFG is a labeled list and cloud spend is per project, so this lane will not choose an entry for you: re-run it once per project with SCOUTFLO_TARGET=<label> set and its own SCOUTFLO_AUDIT_DIR. Labels: $(sh "$TT" "$CFG" gcp labels | tr '\n' ' ')"; exit 1; }
+  _i=0; GCP_IDX=-1
+  while [ "$_i" -lt "$GCP_N" ]; do [ "$(sh "$TT" "$CFG" gcp label "$_i")" = "$SCOUTFLO_TARGET" ] && { GCP_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ "$GCP_IDX" -ge 0 ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET} matches no gcp target in $CFG; labels: $(sh "$TT" "$CFG" gcp labels | tr '\n' ' ')"; exit 1; }
+fi
+GCP_LABEL=$(sh "$TT" "$CFG" gcp label "$GCP_IDX"); GCP_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" project)
+[ -n "$GCP_PROJECT" ] || { echo "gcp target '${GCP_LABEL:-?}' names no project in $CFG; run /scoutflo:connect"; exit 1; }
+BILLING_DATASET=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_bq_dataset)
+BILLING_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_project); [ -n "$BILLING_PROJECT" ] || BILLING_PROJECT="$GCP_PROJECT"
+[ -n "$BILLING_DATASET" ] || { echo "COST-GCP-042: gcp target '${GCP_LABEL}' has no billing_bq_dataset; no export is configured here, so the billing area is at most partial"; exit 0; }
+# bq ls lists 50 items by default; ask for more and say so when the cap is hit.
+if T=$(bq ls --project_id="$BILLING_PROJECT" --format=json --max_results=1000 "$BILLING_DATASET" 2>/dev/null); then
+  printf '%s' "$T" | jq -r 'if length >= 1000 then "COST-GCP-042: table list hit 1000 items and may be partial; an absent export below is unknown, not absent" else empty end'
+  printf '%s' "$T" | jq -r '[.[].tableReference.tableId] as $t
+    | "standard: \([$t[] | select(startswith("gcp_billing_export_v1_"))] | join(",") | if . == "" then "absent" else . end)",
+      "detailed: \([$t[] | select(startswith("gcp_billing_export_resource_v1_"))] | join(",") | if . == "" then "absent" else . end)",
+      "pricing: \([$t[] | select(startswith("cloud_pricing_export"))] | join(",") | if . == "" then "absent" else . end)"'
+  for t in $(printf '%s' "$T" | jq -r '.[].tableReference.tableId | select(startswith("gcp_billing_export_"))'); do
+    # Capture first: `bq show | jq || echo` never fires, because jq exits 0 on empty input.
+    if S=$(bq show --project_id="$BILLING_PROJECT" --format=json "${BILLING_PROJECT}:${BILLING_DATASET}.${t}" 2>/dev/null); then
+      printf '%s' "$S" | jq -c --arg t "$t" '{table: $t, rows: .numRows, bytes: .numBytes, last_modified_ms: .lastModifiedTime}'
+    else
+      echo "COST-GCP-042 unknown: bq show denied for $t"
+    fi
+  done
+else
+  echo "COST-GCP-042 unknown: bq ls denied on ${BILLING_DATASET}; export presence not known"
+fi
+# FOCUS lives in its own immutable dataset in the project chosen at setup.
+if D=$(bq ls --project_id="$BILLING_PROJECT" --format=json --max_results=1000 2>/dev/null); then
+  printf '%s' "$D" | jq -r 'length as $n | [.[].datasetReference.datasetId | select(startswith("gcp_billing_immutable_"))]
+    | if length == 0 and $n >= 1000 then "focus: unknown (dataset list hit 1000 items and may be partial)"
+      elif length == 0 then "focus: absent in this project (it may sit in another FinOps project; ask)" else "focus dataset(s): \(join(","))" end'
+else
+  echo "COST-GCP-042 unknown: dataset list denied in ${BILLING_PROJECT}"
+fi
+```
+
+**The tie-out query, sized before anyone runs it (COST-GCP-043).** The block
+runs a dry run only: it prints how many bytes the query would scan and bills
+nothing. The query itself is customer-run (below) unless query jobs were
+approved.
+
+```bash
+set -eu
+# Resolve the CURRENT gcp target from toolkit.yaml through the shared enumerator — a single block,
+# or the SCOUTFLO_TARGET-selected item of a labeled list (no yq required). Never hand-typed: when
+# gcp: lists several projects there is no single gcp.project, and cloud spend belongs to exactly one
+# project, so picking one silently would attribute another project's bill to this report.
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+[ -f "$CFG" ] || { echo "missing $CFG; run /scoutflo:connect"; exit 1; }
+TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"
+GCP_KIND=$(sh "$TT" "$CFG" gcp kind); GCP_N=$(sh "$TT" "$CFG" gcp count)
+[ "${GCP_N:-0}" -ge 1 ] || { echo "no gcp target configured in $CFG; run /scoutflo:connect"; exit 1; }
+GCP_IDX=0
+if [ "$GCP_KIND" = seq ]; then
+  [ -n "${SCOUTFLO_TARGET:-}" ] || { echo "gcp in $CFG is a labeled list and cloud spend is per project, so this lane will not choose an entry for you: re-run it once per project with SCOUTFLO_TARGET=<label> set and its own SCOUTFLO_AUDIT_DIR. Labels: $(sh "$TT" "$CFG" gcp labels | tr '\n' ' ')"; exit 1; }
+  _i=0; GCP_IDX=-1
+  while [ "$_i" -lt "$GCP_N" ]; do [ "$(sh "$TT" "$CFG" gcp label "$_i")" = "$SCOUTFLO_TARGET" ] && { GCP_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ "$GCP_IDX" -ge 0 ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET} matches no gcp target in $CFG; labels: $(sh "$TT" "$CFG" gcp labels | tr '\n' ' ')"; exit 1; }
+fi
+GCP_LABEL=$(sh "$TT" "$CFG" gcp label "$GCP_IDX"); GCP_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" project)
+[ -n "$GCP_PROJECT" ] || { echo "gcp target '${GCP_LABEL:-?}' names no project in $CFG; run /scoutflo:connect"; exit 1; }
+BILLING_DATASET=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_bq_dataset)
+BILLING_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_project); [ -n "$BILLING_PROJECT" ] || BILLING_PROJECT="$GCP_PROJECT"
+[ -n "$BILLING_DATASET" ] || { echo "COST-GCP-043: no billing_bq_dataset; observed_monthly_spend is null with this reason"; exit 0; }
+BILLING_TABLE="$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null \
+  | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
+[ -n "$BILLING_TABLE" ] || { echo "COST-GCP-043 unknown: no gcp_billing_export_* table readable in ${BILLING_DATASET}"; exit 0; }
+# --dry_run: validated and sized, not executed, not charged.
+bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --dry_run \
+'SELECT invoice.month, currency, cost_type, SUM(cost) AS gross
+   FROM `'"${BILLING_PROJECT}.${BILLING_DATASET}.${BILLING_TABLE}"'`
+  WHERE invoice.month = FORMAT_DATE("%Y%m", DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 1 MONTH))
+  GROUP BY 1, 2, 3' 2>/dev/null \
+  || { echo "COST-GCP-043 unknown: dry run refused (no bigquery.jobs.create in ${BILLING_PROJECT}, or the table is not readable)"; exit 0; }
+echo "COST-GCP-043: table ${BILLING_PROJECT}.${BILLING_DATASET}.${BILLING_TABLE}; hand over the customer-run queries in section 14h with this size"
+```
+
+### 14h. Customer-run queries
+
+The customer runs these in the BigQuery console or `bq query` in
+`BILLING_PROJECT`, with `--maximum_bytes_billed` set to the dry-run size, and
+sends the result. Replace `<TABLE>` with the table COST-GCP-043 printed. Last
+full invoice month in all three.
+
+Tie-out: billed total by cost type (the `observed_monthly_spend` source).
+
+```sql
+SELECT invoice.month, currency, cost_type,
+       ROUND(SUM(cost), 2) AS gross,
+       ROUND(SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)), 2) AS credits,
+       ROUND(SUM(cost) + SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)), 2) AS net
+  FROM `<TABLE>`
+ WHERE invoice.month = FORMAT_DATE('%Y%m', DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 1 MONTH))
+ GROUP BY 1, 2, 3 ORDER BY net DESC;
+```
+
+Commitment cash split: what the commitments absorbed, and what they cost.
+`COMMITTED_USAGE_DISCOUNT` and `COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE` are CUD
+credits; commitment fees are SKUs whose description starts with "Commitment"
+(standard export page above). On billing accounts moved to the new spend-based
+CUD model, discounts replace credits and `consumption_model` identifies them;
+read that column instead of the credit types there.
+
+```sql
+SELECT c.type, ROUND(SUM(c.amount), 2) AS credit
+  FROM `<TABLE>`, UNNEST(credits) c
+ WHERE invoice.month = FORMAT_DATE('%Y%m', DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 1 MONTH))
+ GROUP BY 1 ORDER BY credit;
+SELECT sku.description, ROUND(SUM(cost), 2) AS fee
+  FROM `<TABLE>`
+ WHERE invoice.month = FORMAT_DATE('%Y%m', DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 1 MONTH))
+   AND STARTS_WITH(LOWER(sku.description), 'commitment')
+ GROUP BY 1 ORDER BY fee DESC;
+```
+
+Per-resource billed cost (detailed export only), so each finding shows what the
+resource cost last month (SKILL.md "Billed cost beside each opportunity").
+
+```sql
+SELECT project.id AS project, service.description AS service, resource.global_name AS resource,
+       ROUND(SUM(cost) + SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)), 2) AS net, currency
+  FROM `<TABLE>`
+ WHERE invoice.month = FORMAT_DATE('%Y%m', DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 1 MONTH))
+   AND resource.global_name IS NOT NULL
+ GROUP BY 1, 2, 3, 5 ORDER BY net DESC LIMIT 500;
+```
+
+**Expected and what it means.**
+
+- `COST-GCP-041`: an `ACTIVE` commitment covering a family and region where a
+  saving sits makes that saving `behind-commitment` until `end`; usage above it
+  is `this-quarter`. `autoRenew` on is a decision to record. `unknown` lines go
+  to the coverage view as gaps; they never become "no commitments".
+- `COST-GCP-042`: "detailed: absent" makes per-resource billed cost and GKE
+  namespace spend `not available`, and the billing area `partial`. A table whose
+  `last_modified_ms` is days old is a stale export; say so. A FOCUS dataset
+  found is reported as present (Preview), not required.
+- `COST-GCP-043`: the result sets `observed_monthly_spend` (net, last full
+  invoice month) and the cash split. Until the customer returns it, spend is
+  `null` with the reason "tie-out query not yet run", never 0.

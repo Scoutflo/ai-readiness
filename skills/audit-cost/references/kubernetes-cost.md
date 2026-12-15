@@ -363,6 +363,12 @@ Expected: a reservation ratio near 1.0 means the pool is well-packed. A low rati
 
 ## 12. Cluster-cost integration — Kubecost / OpenCost (COST-K8S-008)
 
+On EKS, check COST-AWS-060 first: when split cost allocation data is in a CUR 2.0
+export, the customer-run cluster and namespace query in
+[aws-cost-billing.md](aws-cost-billing.md) §9 is the provider's own split of the
+billed node cost and is preferred to Kubecost or OpenCost; otherwise this check's
+order stands.
+
 The **only** native-dollar check, and only when `kubernetes.cost_integration_url` is configured. Never assume the integration exists — a missing endpoint excludes this check (section 3), it does not fabricate one.
 
 **Kubecost** exposes actual allocated cost *and* a right-sizing recommendation with a savings figure:
@@ -717,3 +723,71 @@ Never print `$0`, and never sum a ratio into a dollar. Then render the per-row t
 Never run any of these against the target cluster — they mutate state, and this audit only ever reads:
 
 `kubectl apply`, `create`, `edit`, `patch`, `replace`, `delete`, `label`, `annotate`, `scale`, `autoscale`, `rollout`, `set` (`set resources`, `set image`, ...), `cordon`, `drain`, `uncordon`, `taint`, `exec`, `cp`, `attach`, `debug`, `port-forward` (as a mutation path), and `auth reconcile`. Specifically for this cost catalog: **never delete the orphaned PVs (COST-K8S-005), never delete the finished Jobs/Pods (COST-K8S-006), never scale a Deployment or edit an HPA (COST-K8S-004), never resize a PVC or a container request** — every one of those is a finding to *report*, and remediation is a confirm-then-verify setup-lane action, never taken by the audit. HTTP calls to a Kubecost/OpenCost endpoint are read-only `GET`s only; never `POST`/`PUT`/`DELETE` to a cost-integration API. This audit uses only `kubectl get`/`top`/`describe`/`version`/`api-resources` and read-only `GET`s.
+
+## 16. Field method on Kubernetes
+
+The field method in [SKILL.md](../SKILL.md) ("Money integrity") applies to
+cluster findings unchanged; `check-cost.sh` does not care which provider a row
+came from. What differs on Kubernetes is where a namespace's money comes from
+and who can say yes. Sources read 2026-12-15.
+
+**Allocation source, in this order.** Use the first one that answers and name it
+in the finding:
+
+1. **The cloud's own split of the bill.** EKS: split cost allocation data in the
+   CUR (pod-level rows from the amortized instance cost and each pod's CPU and
+   memory share, with `aws:eks:namespace` and `aws:eks:workload-name` tags; it
+   must be turned on in Cost Management preferences and in the CUR export)
+   ([AWS](https://docs.aws.amazon.com/cur/latest/userguide/split-cost-allocation-data.html)).
+   GKE: cost allocation in the detailed billing export, COST-GCP-024. AKS: the
+   cost analysis add-on, built on OpenCost and reconciled with the invoice
+   (Standard or Premium tier, EA or MCA offers only)
+   ([Microsoft](https://learn.microsoft.com/en-us/azure/aks/cost-analysis)).
+   Label `measured`.
+2. **Kubecost or OpenCost query service** (section 12, COST-K8S-008). Allocated
+   cost is `measured`; a Kubecost `monthlySavings` figure is the one
+   `provider-quoted` figure in this file.
+3. **Prometheus** (section 5): usage and requests over a window. With the node
+   bill from source 1 or the cloud lane, a namespace's share of requests ×
+   the measured node bill is an `estimated` allocation.
+4. **Requests only** (`kubectl`): share of requests, snapshot. `estimated`, and
+   the finding says so.
+
+Idle capacity (allocatable nobody requested) and system overhead are their own
+lines in the allocation, never spread silently across namespaces.
+
+**Ranges.** A request cut saves money only when nodes leave. A rightsizing row
+carries an open `decision` (see "Who decides"), so until the owner agrees it is
+`open-decision` with realistic 0, as `check-cost.sh` requires. Once the owner
+agrees it is `midpoint` with low 0 until COST-K8S-007 and COST-K8S-013 show a
+node can actually go, and stretch = the allocated cost of the freed requests. When
+consolidation is proven (a pool that drops a stated number of nodes), the row
+becomes the node bill that stops: `measured` if read from the bill, `single-figure`.
+
+**Double counting.** Container rightsizing, node-pool rightsizing and the cloud
+advisor's rightsizing of the node VMs (Compute Optimizer, Recommender, Advisor)
+can describe the same money. Count one; the others set `double_count_of`.
+Kubecost savings and a cloud advisor's figure on the same nodes are the same
+saving.
+
+**Timing.** Nodes covered by a Savings Plan, CUD or reservation make a node
+saving `behind-commitment` until the end date from the cloud lane
+(aws-cost-billing.md COST-AWS-029, gcp-cost.md COST-GCP-041, azure-cost.md
+COST-AZ-026).
+
+**Who decides.** The workload owner decides requests, limits and replicas; the
+platform owner decides node pools, Karpenter policy and disruption budgets.
+Each such row carries a `decision` with that owner until they agree.
+
+**Non-production gates.** A schedule or spot move for non-production
+(COST-K8S-015) needs the hours the team states it must stay up, recorded in
+`gate` (for example "CI runners 08:00–20:00 weekdays"). Without a stated gate,
+the row is `open-decision`. Shared services that production depends on are
+never in a non-production saving.
+
+**Coverage.** The Kubernetes area is `deep` only with an allocation source from
+1 or 2, windowed ratios from 3, node pools (COST-K8S-010) and the orphan chain
+(COST-K8S-011). Ratios without spend make it `partial`. Tracker comparison and
+the freeze apply unchanged ([cost-schema.md](../../../report-standard/cost-schema.md#tracker-comparison-tracker-comparisonjson-0260-and-later));
+match a tracker row by cluster, namespace and workload, never by workload name
+alone.

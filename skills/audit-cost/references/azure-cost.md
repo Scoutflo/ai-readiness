@@ -48,6 +48,9 @@ One permanent ID per check; IDs never change or get reused. "Savings figure" is 
 | COST-AZ-023 | Stopped-but-not-deallocated VMs (still billed for compute) | Resource Graph `2022-10-01` (`microsoft.compute/virtualmachines`, `PowerState/stopped`); confirmed direct ARM `2024-07-01` fallback | None (presence fact) |
 | COST-AZ-024 | VMSS over-provisioning (high fixed capacity, no autoscale) | Resource Graph `2022-10-01` (`microsoft.compute/virtualmachinescalesets` + `microsoft.insights/autoscalesettings`) | None (presence fact) |
 | COST-AZ-025 | Orphaned resources (unattached NICs, unused NSGs/route tables, aged snapshots) | Resource Graph `2022-10-01` (multiple types) | None (presence fact) |
+| COST-AZ-026 | Reservations and savings plans: end dates, renewal, scope and utilization (section 14) | `GET` Microsoft.Capacity `reservations` `2022-11-01`; `GET` Microsoft.BillingBenefits `savingsPlans` `2022-11-01` | None (presence fact); sets `timing` `behind-commitment` with the end date on covered savings |
+| COST-AZ-027 | Which Cost Management exports exist, FOCUS included, and their last run (section 14) | `GET` Cost Management `exports` `2025-03-01` with `$expand=runHistory` | None (coverage fact) |
+| COST-AZ-028 | Last month's billed total by service and the amortized split by pricing model: the tie-out denominator (section 14) | Cost Management Query REST `2023-11-01` (`ActualCost`, `AmortizedCost`, `TheLastMonth`) | None itself; the totals are `measured` and set `observed_monthly_spend` |
 
 ## 4. Conventions
 
@@ -478,7 +481,7 @@ printf '%s' "$CM_RESULT" | jq -e '.properties.columns | type=="array"' >/dev/nul
 printf '%s' "$CM_RESULT" | jq '{columns: [.properties.columns[].name], rows: .properties.rows}'
 ```
 
-**Expected & failure meaning.** The response's `rows` carry the subscription's month-to-date `PreTaxCost` with its currency column — report the provider's own total **verbatim** as context, with its currency and the `MonthToDate` window, on its own COST-AZ-020 line. **Never** sum it into the savings total, and **never** blend two subscriptions' totals into one number (report each scope's total separately). A `403` → `excluded` with the doctor's reason. A persistent `429` after the section 4 backoff → `blocked, reason: "Cost Management throttled (429) after retries"` — never a guessed or `0` figure. Present spend as spend; mixing it into savings misleads a budget conversation.
+**Expected & failure meaning.** The response's `rows` carry the subscription's month-to-date `PreTaxCost` with its currency column — report the provider's own total **verbatim** as context, with its currency and the `MonthToDate` window, on its own COST-AZ-020 line. **Never** sum it into the savings total, and **never** blend two subscriptions' totals into one number (report each scope's total separately). A `403` → `excluded` with the doctor's reason. A persistent `429` after the section 4 backoff → `blocked, reason: "Cost Management throttled (429) after retries"` — never a guessed or `0` figure. On a Microsoft Customer Agreement subscription that names the column `Cost` or `CostUSD`, the `PreTaxCost` body is refused and the row is `blocked`, never a figure; change the aggregation's `name` to `Cost` and re-run (section 14g, COST-AZ-028). Present spend as spend; mixing it into savings misleads a budget conversation.
 
 ## 11. Presence facts via Resource Graph (COST-AZ-021 to COST-AZ-025)
 
@@ -594,8 +597,341 @@ Any of these in an audit transcript is a lane violation, whatever the justificat
 - `az vm start|stop|deallocate|delete|restart|resize|update`, `az vmss start|stop|deallocate|delete|scale|update` — acting on an idle/right-sizing recommendation is a setup-lane change, never an audit action.
 - `az disk delete|update`, `az snapshot delete|create`, `az image delete`.
 - `az network public-ip delete|update`, `az network nic delete`, `az network nsg delete`, `az network route-table delete`.
+- `az costmanagement export create|update|delete`, the exports `run` (execute) action and any `PUT` to `Microsoft.CostManagement/exports` — an export is a standing configuration change in the customer's tenant; COST-AZ-027 only lists exports with `GET`.
 - `az reservations reservation-order purchase`, `az billing ...` mutations, any Savings Plan purchase — **purchasing a reservation or savings plan spends money**; COST-AZ-003/004 are advisory only.
 - `az sql db update|delete`, `az cosmosdb update|delete`, and any tier/throughput change acting on a COST-AZ-005 database recommendation.
 - `az aks scale|update|delete` and any node-pool mutation acting on an AKS cost recommendation.
 - `az account set` (mutates shared local az state; this audit passes the explicit `SUB` + minted `ARM_TOKEN` instead), `az login`, `az logout`, `az account clear`.
 - Any POST to any webhook, including a smoke test; the toolkit Slack brief in the skill's final phase is the single exception and posts only to the brief webhook from `slack.webhook_env`.
+
+## 14. Field method on Azure (COST-AZ-026 to COST-AZ-028)
+
+The field method in [SKILL.md](../SKILL.md) ("Money integrity") and
+[cost-schema.md](../../../report-standard/cost-schema.md#field-method-toolkit_version-01257-and-later)
+is provider-agnostic: `check-cost.sh` validates ranges, labels, timing,
+decisions, duplicates, coverage, the build-up and the freeze the same way for
+every provider. This section maps each rule to Azure. Sources were read on
+2026-12-15; re-read them when the area is opened.
+
+### 14a. Ranges and figure labels
+
+| Azure figure | Label | Range rule |
+| --- | --- | --- |
+| Advisor cost recommendation amount (COST-AZ-001 … 005), monthly and USD as Advisor returns it | `provider-quoted` | `single-figure`; `open-decision` with realistic 0 when the action waits on an owner (shut down, buy a reservation or savings plan) |
+| Advisor amount that is annual, or in another currency | none in USD fields | Quoted in its own unit in the body (section 1). Microsoft's own pages disagree on the period of `extendedProperties.savingsAmount` (a Resource Graph sample calls it monthly; the [savings guide](https://learn.microsoft.com/en-us/azure/advisor/advisor-how-to-calculate-total-cost-savings) totals it per year; `annualSavingsAmount` also exists). Treat the period as unverified until the tenant's own response shows it |
+| Cost Management Query totals (COST-AZ-020, COST-AZ-028) and export rows | `measured` | Context. A saving that is exactly a billed amount that stops (an unattached disk's own charge) is `measured`; anything else built from it is `estimated` |
+| Retail price × observed usage (a SKU change Advisor did not price) | `estimated`, with the price page and read date | `midpoint` for a spread; an "up to X" is low 0, stretch X |
+| Reservation or savings plan purchase (COST-AZ-003, 004) | `provider-quoted` or `estimated` | Always `open-decision` until finance decides; `gate` names who owns purchases (EA or MCA billing admin, or the CSP partner) |
+
+### 14b. Timing: reservations and savings plans
+
+- **Reservations**: `GET /providers/Microsoft.Capacity/reservations?api-version=2022-11-01`
+  lists every reservation the identity can see in the tenant, with
+  `properties.expiryDateTime`, `term` (`P1Y`, `P3Y`, `P5Y`), `renew`,
+  `appliedScopeType` (`Single`, `Shared`, `ManagementGroup`),
+  `appliedScopeProperties`, `reservedResourceType`, `provisioningState` and
+  `utilization.aggregates` (1, 7 and 30 days)
+  ([Reservation - List All](https://learn.microsoft.com/en-us/rest/api/reserved-vm-instances/reservation/list-all?view=rest-reserved-vm-instances-2022-11-01), read 2026-12-15).
+  Seeing every reservation needs the Reservations Reader role at tenant scope
+  ([permissions](https://learn.microsoft.com/en-us/azure/cost-management-billing/reservations/view-reservations), read 2026-12-15).
+- **Savings plans**: `GET /providers/Microsoft.BillingBenefits/savingsPlans?api-version=2022-11-01`
+  with `properties.expiryDateTime`, `term`, `renew`, `commitment`
+  (`amount`, `currencyCode`, `grain: Hourly`), `appliedScopeType` and
+  `utilization` ([Savings Plan - List All](https://learn.microsoft.com/en-us/rest/api/billingbenefits/savings-plan/list-all?view=rest-billingbenefits-2022-11-01), read 2026-12-15).
+  The reader role for savings plans was not re-read this release.
+
+Rules:
+
+- A saving on usage a reservation covers (same `reservedResourceType` and SKU
+  family, and a scope that includes this subscription) is `behind-commitment`
+  until `expiryDateTime`; usage above the reservation is `this-quarter`. For
+  a compute savings plan, any covered compute spend is behind it.
+- `renew: true` with no decision to turn it off means the commitment does not
+  end on its date: keep `behind-commitment` and record the renewal decision.
+- Low utilization (30-day aggregate) is its own finding for the commitment
+  owner, never a saving on the resources.
+- A 403 is `unknown`, never "no reservations". Rows on services a commitment
+  could cover stay `behind-commitment` until the terms are known.
+- Retirement-dependent savings are `behind-retirement` with the owner's date.
+
+### 14c. Tie-out: the billed total is the ceiling
+
+The billed total for the subscription is the Cost Management Query `ActualCost`
+for `TheLastMonth` (COST-AZ-028; [Query - Usage](https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage?view=rest-cost-management-2023-11-01), read 2026-12-15).
+`ActualCost` shows purchases in the month they were paid; `AmortizedCost`
+spreads them over the term. Use `ActualCost` for the invoice tie-out and
+`AmortizedCost` to see what each service really consumes.
+
+- `savings_build_up.stretch` never exceeds the billed spend of the services it
+  touches, and the build-up never exceeds the billed total in scope.
+- Never add subscriptions' totals together yourself (section 4). A
+  multi-subscription estate ties out per subscription, or at a billing scope the
+  customer reads and sends.
+- No read means `observed_monthly_spend: null` with the reason, never 0.
+
+### 14d. Coverage: the areas on Azure
+
+| Area | Deep needs | Typical partial |
+| --- | --- | --- |
+| Billing and commitments | Exports detected (COST-AZ-027), tie-out (COST-AZ-028), reservations and savings plans with end dates and utilization (COST-AZ-026) | Reservations `unknown` (no tenant reader role) |
+| Compute | Advisor right-size and shutdown (COST-AZ-001, 002), stopped-not-deallocated VMs (023), VMSS without autoscale (024) | Advisor not readable |
+| Kubernetes (AKS) | Namespace cost from AKS cost analysis or Kubecost/OpenCost joined to request ratios (kubernetes-cost.md "Field method on Kubernetes") | Ratios only, no allocation source |
+| Storage | Unattached disks (021), snapshots and orphans (025), storage Advisor items from the sweep (005) | Snapshot retention not declared |
+| Databases | SQL, Cosmos DB and other database Advisor items (005) | Only Advisor's view |
+| Network egress | Unassociated public IPs (022), network spend by service from COST-AZ-028 | No per-resource network spend |
+| Logging and monitoring | Log Analytics and Monitor spend from COST-AZ-028 | Workspace retention not read |
+| Idle and non-production | Idle and shutdown items (002, 021 … 025), non-production subscriptions declared | Non-production not declared |
+
+Clean results are listed ("no VM stopped without deallocation").
+
+### 14e. Cost exports and FOCUS (parity with AWS CUR/FOCUS)
+
+`GET {scope}/providers/Microsoft.CostManagement/exports?api-version=2025-03-01&$expand=runHistory`
+lists the exports at a scope with `properties.definition.type` (`Usage`,
+`ActualCost`, `AmortizedCost`, `FocusCost`, `PriceSheet`,
+`ReservationTransactions`, `ReservationRecommendations`, `ReservationDetails`),
+`format` (`Csv`, `Parquet`), `schedule.status` and the last run
+([Exports - List](https://learn.microsoft.com/en-us/rest/api/cost-management/exports/list?view=rest-cost-management-2025-03-01), read 2026-12-15).
+The `az costmanagement export list --scope` command reads the same list, but it
+belongs to an extension that installs itself on first use, and its `--type`
+help lists only `ActualCost`, `AmortizedCost` and `Usage`
+([CLI reference](https://learn.microsoft.com/en-us/cli/azure/costmanagement/export?view=azure-cli-latest), read 2026-12-15).
+The block uses the REST read, so nothing is installed.
+
+A FOCUS export ("Cost and usage details (FOCUS)") combines actual and amortized
+cost; it is not offered at management-group scope or on MOSP billing scopes
+([exports tutorial](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/tutorial-improved-exports), read 2026-12-15).
+Its columns include `BilledCost`, `EffectiveCost`, `ListCost`, `ResourceId`,
+`ServiceName`, `CommitmentDiscountId`, `CommitmentDiscountStatus`,
+`PricingCategory`, `ChargePeriodStart`, `BillingPeriodStart` and `SubAccountId`
+([FOCUS schema](https://learn.microsoft.com/en-us/azure/cost-management-billing/dataset-schema/cost-usage-details-focus), read 2026-12-15).
+Exports at a billing-account or billing-profile scope are not visible from the
+subscription scope: when none show here, say "none at subscription scope;
+billing-scope exports unknown" and ask.
+
+Creating, running or deleting an export is a write: `az costmanagement export
+create|update|delete`, and the `run` (execute) action. Suggest one; never make
+one.
+
+### 14f. Tracker comparison and the freeze
+
+Unchanged from [cost-schema.md](../../../report-standard/cost-schema.md#tracker-comparison-tracker-comparisonjson-0260-and-later).
+On Azure, match a tracker row to a finding by the full ARM resource ID,
+compared in lower case (ARM IDs are case-insensitive and exports, Advisor and
+Resource Graph do not agree on case). A name alone matches nothing.
+
+### 14g. The blocks
+
+**Reservations and savings plans with end dates (COST-AZ-026).** GET only.
+
+```bash
+set -eu
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done
+[ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+[ -f "$CFG" ] || { echo "missing $CFG; run /scoutflo:connect"; exit 1; }
+TT="${CLAUDE_PLUGIN_ROOT}/report-standard/toolkit-targets.sh"
+AZ_KIND=$(sh "$TT" "$CFG" azure kind); AZ_N=$(sh "$TT" "$CFG" azure count)
+[ "${AZ_N:-0}" -ge 1 ] || { echo "no azure target configured"; exit 1; }
+AZ_IDX=0
+if [ "$AZ_KIND" = seq ]; then
+  AZ_IDX=""; _i=0
+  while [ "$_i" -lt "$AZ_N" ]; do
+    [ "$(sh "$TT" "$CFG" azure label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && AZ_IDX=$_i
+    _i=$((_i+1))
+  done
+  [ -n "$AZ_IDX" ] || { echo "select a azure target with SCOUTFLO_TARGET; labels: $(sh "$TT" "$CFG" azure labels | tr '\n' ' ')"; exit 1; }
+fi
+AZ_LABEL=$(sh "$TT" "$CFG" azure label "$AZ_IDX")
+SUB=$(sh "$TT" "$CFG" azure get "$AZ_IDX" subscription_id)
+[ -n "$SUB" ] || { echo "azure.subscription_id is required; no ambient subscription is selected"; exit 1; }
+AZ_ID=$(az account show --subscription "$SUB" -o json) || { echo "Azure identity read failed; stop"; exit 1; }
+printf '%s' "$AZ_ID" | jq -e --arg sub "$SUB" '.id == $sub and .tenantId != null' >/dev/null || { echo "Azure identity differs from azure.subscription_id; stop"; exit 1; }
+printf '%s' "$AZ_ID" | jq -r --arg label "$AZ_LABEL" '"azure target=\($label) subscription=\(.id) tenant=\(.tenantId)"'
+ARM_TOKEN=$(az account get-access-token --subscription "$SUB" --resource https://management.azure.com --query accessToken -o tsv)
+[ -n "$ARM_TOKEN" ] || { echo "Azure ARM token unavailable; stop"; exit 1; }
+arm_get() { # GET-only read of one ARM URL: prints the JSON body, or returns 1.
+  _resp=$(curl -sS --max-time 30 -w '\n%{http_code}' -H "Authorization: Bearer ${ARM_TOKEN}" "$1") || return 1
+  _code=$(printf '%s' "$_resp" | tail -n1); _payload=$(printf '%s' "$_resp" | sed '$d')
+  [ "$_code" = 200 ] && printf '%s' "$_payload" | jq -e 'type == "object" and (has("error") | not)' >/dev/null || return 1
+  printf '%s' "$_payload"
+}
+arm_list() { # Follow nextLink (bounded) and print one JSON array of .value; return 1 on any failed page.
+  _url="$1"; _all='[]'; _p=0
+  while [ -n "$_url" ] && [ "$_p" -lt 20 ]; do
+    _page=$(arm_get "$_url") || return 1
+    _all=$(printf '%s' "$_all" | jq --argjson p "$_page" '. + ($p.value // [])')
+    _url=$(printf '%s' "$_page" | jq -r '.nextLink // empty'); _p=$((_p+1))
+  done
+  [ -z "$_url" ] || { echo "more pages than read; page further before calling the list complete" >&2; return 1; }
+  printf '%s' "$_all"
+}
+if R=$(arm_list "https://management.azure.com/providers/Microsoft.Capacity/reservations?api-version=2022-11-01"); then
+  printf '%s' "$R" | jq -c --arg sub "/subscriptions/$SUB" '.[] | select(.properties.archived != true) | {name: .properties.displayName, sku: .sku.name,
+     type: .properties.reservedResourceType, state: .properties.provisioningState, term: .properties.term,
+     expires: .properties.expiryDateTime, renew: .properties.renew, scope: .properties.appliedScopeType,
+     covers_this_subscription: (([.properties.appliedScopeProperties.subscriptionId, .properties.appliedScopeProperties.resourceGroupId,
+         .properties.appliedScopes[]?] | map(select(. != null and . != "") | ascii_downcase)) as $ids
+       | (if ($ids | map(. == ($sub | ascii_downcase) or startswith(($sub | ascii_downcase) + "/")) | any) then true
+          elif .properties.appliedScopeType == "Single" and ($ids | length) > 0 then false
+          else "unknown" end)),
+     util_30d: ([.properties.utilization.aggregates[]? | select(.grain == 30) | .value][0])}'
+  printf '%s' "$R" | jq -r 'if length == 0 then "COST-AZ-026: no reservations visible to this identity (read succeeded; without tenant Reservations Reader this is not proof there are none)" else empty end'
+else
+  echo "COST-AZ-026 unknown: reservations not readable; covered savings stay behind-commitment until the terms are known"
+fi
+if P=$(arm_list "https://management.azure.com/providers/Microsoft.BillingBenefits/savingsPlans?api-version=2022-11-01"); then
+  printf '%s' "$P" | jq -c '.[] | {name: .properties.displayName, sku: .sku.name, state: .properties.provisioningState,
+     term: .properties.term, expires: .properties.expiryDateTime, renew: .properties.renew,
+     commitment: .properties.commitment, scope: .properties.appliedScopeType,
+     util_30d: ([.properties.utilization.aggregates[]? | select(.grain == 30) | .value][0])}'
+  printf '%s' "$P" | jq -r 'if length == 0 then "COST-AZ-026: no savings plans visible to this identity (read succeeded)" else empty end'
+else
+  echo "COST-AZ-026 unknown: savings plans not readable"
+fi
+```
+
+**Which cost exports exist, FOCUS included (COST-AZ-027).** GET only, at the
+subscription scope.
+
+```bash
+set -eu
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done
+[ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+[ -f "$CFG" ] || { echo "missing $CFG; run /scoutflo:connect"; exit 1; }
+TT="${CLAUDE_PLUGIN_ROOT}/report-standard/toolkit-targets.sh"
+AZ_KIND=$(sh "$TT" "$CFG" azure kind); AZ_N=$(sh "$TT" "$CFG" azure count)
+[ "${AZ_N:-0}" -ge 1 ] || { echo "no azure target configured"; exit 1; }
+AZ_IDX=0
+if [ "$AZ_KIND" = seq ]; then
+  AZ_IDX=""; _i=0
+  while [ "$_i" -lt "$AZ_N" ]; do
+    [ "$(sh "$TT" "$CFG" azure label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && AZ_IDX=$_i
+    _i=$((_i+1))
+  done
+  [ -n "$AZ_IDX" ] || { echo "select a azure target with SCOUTFLO_TARGET; labels: $(sh "$TT" "$CFG" azure labels | tr '\n' ' ')"; exit 1; }
+fi
+AZ_LABEL=$(sh "$TT" "$CFG" azure label "$AZ_IDX")
+SUB=$(sh "$TT" "$CFG" azure get "$AZ_IDX" subscription_id)
+[ -n "$SUB" ] || { echo "azure.subscription_id is required; no ambient subscription is selected"; exit 1; }
+AZ_ID=$(az account show --subscription "$SUB" -o json) || { echo "Azure identity read failed; stop"; exit 1; }
+printf '%s' "$AZ_ID" | jq -e --arg sub "$SUB" '.id == $sub and .tenantId != null' >/dev/null || { echo "Azure identity differs from azure.subscription_id; stop"; exit 1; }
+printf '%s' "$AZ_ID" | jq -r --arg label "$AZ_LABEL" '"azure target=\($label) subscription=\(.id) tenant=\(.tenantId)"'
+ARM_TOKEN=$(az account get-access-token --subscription "$SUB" --resource https://management.azure.com --query accessToken -o tsv)
+[ -n "$ARM_TOKEN" ] || { echo "Azure ARM token unavailable; stop"; exit 1; }
+E_URL="https://management.azure.com/subscriptions/${SUB}/providers/Microsoft.CostManagement/exports?api-version=2025-03-01&%24expand=runHistory"
+if E=$(curl -sS --max-time 30 -w '\n%{http_code}' -H "Authorization: Bearer ${ARM_TOKEN}" "$E_URL") \
+   && [ "$(printf '%s' "$E" | tail -n1)" = 200 ] \
+   && B=$(printf '%s' "$E" | sed '$d') && printf '%s' "$B" | jq -e 'type == "object" and (has("error") | not)' >/dev/null; then
+  printf '%s' "$B" | jq -c '.value[]? | {name, type: .properties.definition.type, timeframe: .properties.definition.timeframe,
+     data_version: .properties.definition.dataSet.configuration.dataVersion, format: .properties.format,
+     schedule: .properties.schedule.status, recurrence: .properties.schedule.recurrence,
+     next_run: .properties.nextRunTimeEstimate,
+     last_run: ([.properties.runHistory.value[]? | {status, at: .processingEndTime}] | first)}'
+  printf '%s' "$B" | jq -r '[.value[]?.properties.definition.type] as $t
+    | "focus: \(if ($t | index("FocusCost")) then "present" else "absent at subscription scope" end); actual/amortized exports: \([$t[] | select(. == "ActualCost" or . == "AmortizedCost" or . == "Usage")] | length)",
+      (if ($t | length) == 0 then "COST-AZ-027: no exports at subscription scope; billing-scope exports unknown (ask)" else empty end)'
+else
+  echo "COST-AZ-027 unknown: exports not readable at subscription scope"
+fi
+```
+
+**The billed total and how it was paid (COST-AZ-028).** Two Cost Management
+queries through the section 4 `arm_post` helper (a read that uses POST,
+rate-limited): last month's `ActualCost` by service, then `AmortizedCost` by
+pricing model.
+
+```bash
+set -eu
+CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done
+[ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
+[ -f "$CFG" ] || { echo "missing $CFG; run /scoutflo:connect"; exit 1; }
+TT="${CLAUDE_PLUGIN_ROOT}/report-standard/toolkit-targets.sh"
+AZ_KIND=$(sh "$TT" "$CFG" azure kind); AZ_N=$(sh "$TT" "$CFG" azure count)
+[ "${AZ_N:-0}" -ge 1 ] || { echo "no azure target configured"; exit 1; }
+AZ_IDX=0
+if [ "$AZ_KIND" = seq ]; then
+  AZ_IDX=""; _i=0
+  while [ "$_i" -lt "$AZ_N" ]; do
+    [ "$(sh "$TT" "$CFG" azure label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && AZ_IDX=$_i
+    _i=$((_i+1))
+  done
+  [ -n "$AZ_IDX" ] || { echo "select a azure target with SCOUTFLO_TARGET; labels: $(sh "$TT" "$CFG" azure labels | tr '\n' ' ')"; exit 1; }
+fi
+AZ_LABEL=$(sh "$TT" "$CFG" azure label "$AZ_IDX")
+SUB=$(sh "$TT" "$CFG" azure get "$AZ_IDX" subscription_id)
+[ -n "$SUB" ] || { echo "azure.subscription_id is required; no ambient subscription is selected"; exit 1; }
+AZ_ID=$(az account show --subscription "$SUB" -o json) || { echo "Azure identity read failed; stop"; exit 1; }
+printf '%s' "$AZ_ID" | jq -e --arg sub "$SUB" '.id == $sub and .tenantId != null' >/dev/null || { echo "Azure identity differs from azure.subscription_id; stop"; exit 1; }
+printf '%s' "$AZ_ID" | jq -r --arg label "$AZ_LABEL" '"azure target=\($label) subscription=\(.id) tenant=\(.tenantId)"'
+ARM_TOKEN=$(az account get-access-token --subscription "$SUB" --resource https://management.azure.com --query accessToken -o tsv)
+[ -n "$ARM_TOKEN" ] || { echo "Azure ARM token unavailable; stop"; exit 1; }
+arm_post() { # READ that uses POST: Resource Graph /resources or Cost Management /query only.
+  _url="$1"; _body="$2"; _attempt=1
+  _headers=$(mktemp)
+  while :; do
+    if ! _resp=$(curl -sS --max-time 30 -D "$_headers" -w '\n%{http_code}' -X POST "$_url" -H "Authorization: Bearer ${ARM_TOKEN}" -H 'Content-Type: application/json' -d "$_body"); then
+      rm -f "$_headers"; echo "Azure read transport failure; check blocked" >&2; return 1
+    fi
+    _code=$(printf '%s' "$_resp" | tail -n1); _payload=$(printf '%s' "$_resp" | sed '$d')
+    if [ "$_code" = 429 ] && [ "$_attempt" -lt 5 ]; then
+      _ra=$(sed -n 's/^[Rr]etry-[Aa]fter:[[:space:]]*\([0-9]\{1,\}\).*/\1/p' "$_headers" | head -n1)
+      _wait=${_ra:-$((_attempt * _attempt * 2))}; [ "$_wait" -le 30 ] || _wait=30
+      sleep "$_wait"; _attempt=$((_attempt+1)); continue
+    fi
+    rm -f "$_headers"
+    [ "$_code" = 200 ] && printf '%s' "$_payload" | jq -e 'type == "object" and (has("error") | not)' >/dev/null || { echo "Azure read refused/invalid (HTTP $_code); check blocked" >&2; return 1; }
+    printf '%s' "$_payload"; return 0
+  done
+}
+CM_URL="https://management.azure.com/subscriptions/${SUB}/providers/Microsoft.CostManagement/query?api-version=2023-11-01"
+BODY_ACTUAL='{"type":"ActualCost","timeframe":"TheLastMonth","dataset":{"granularity":"None","aggregation":{"totalCost":{"name":"PreTaxCost","function":"Sum"}},"grouping":[{"type":"Dimension","name":"ServiceName"}]}}'
+if A=$(arm_post "$CM_URL" "$BODY_ACTUAL"); then
+  printf '%s' "$A" | jq -c '{columns: [.properties.columns[]?.name], rows: .properties.rows}'
+else
+  echo "COST-AZ-028 unknown: last-month actual cost not readable; observed_monthly_spend is null with this reason"
+fi
+# PricingModel splits on-demand, reservation, savings plan and spot. The dimension name was not
+# re-read on the Query page this release; a rejection is reported, never read as "all on demand".
+BODY_AMORT='{"type":"AmortizedCost","timeframe":"TheLastMonth","dataset":{"granularity":"None","aggregation":{"totalCost":{"name":"PreTaxCost","function":"Sum"}},"grouping":[{"type":"Dimension","name":"PricingModel"}]}}'
+if M=$(arm_post "$CM_URL" "$BODY_AMORT"); then
+  printf '%s' "$M" | jq -c '{columns: [.properties.columns[]?.name], rows: .properties.rows}'
+else
+  echo "COST-AZ-028 unknown: amortized split by pricing model not readable"
+fi
+```
+
+**Customer-run: per-resource billed cost.** Grouping the query above by
+`ResourceId` reads the same data but returns one row per resource and pages
+slowly under the rate limit. For a large subscription, ask the customer for one
+of these instead:
+
+1. From a FOCUS export (COST-AZ-027): sum `BilledCost` and `EffectiveCost` by
+   `ResourceId` for rows whose `BillingPeriodStart` is last month, across every
+   file the run's `manifest.json` lists (exports are split into parts). Send
+   the top 500 rows as CSV.
+2. Without an export: Cost Management, Cost analysis, the Resources view for
+   last month, Download, CSV.
+
+**Expected and what it means.**
+
+- `COST-AZ-026`: each reservation or savings plan that covers this subscription
+  sets `behind-commitment` with `expires` on the savings it covers.
+  `covers_this_subscription` is `true` only when the scope names this
+  subscription (or a resource group in it), `false` only for a `Single` scope whose IDs name
+  another subscription, and `unknown` for `Shared` and `ManagementGroup` scopes,
+  whose member subscriptions this block does not resolve. Treat `unknown` as
+  covering: the saving stays `behind-commitment`, never `this-quarter`. `renew: true`
+  is a decision to record. A 30-day utilization well under 100% goes to the
+  commitment owner. `unknown` is a coverage gap, never "none".
+- `COST-AZ-027`: `focus: present` means per-resource billed and amortized cost
+  can be had from the customer's own files. No cost export means the billing
+  area is `partial` and per-resource cost is `not available` unless the
+  customer sends the CSV.
+- `COST-AZ-028`: the `ActualCost` total sets `observed_monthly_spend` (with its
+  currency and "last month"); the amortized split shows how much runs under a
+  commitment. Some Microsoft Customer Agreement subscriptions name the cost
+  column `Cost` or `CostUSD` rather than `PreTaxCost`. A query that names a
+  column the scope lacks is refused, and the block prints `unknown`, never a
+  figure. To read such a subscription, change `"name":"PreTaxCost"` in both
+  bodies to `Cost` (billing currency; `CostUSD` only when a USD figure is
+  wanted) and run it again. The same applies to the COST-AZ-020 body. Never sum a saving above the billed spend of its service.
