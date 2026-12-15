@@ -46,7 +46,11 @@ CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml
 SCOUTFLO_ENV="${SCOUTFLO_ENV_FILE:-}"; [ -n "$SCOUTFLO_ENV" ] || { if [ -f "./.scoutflo/env" ]; then SCOUTFLO_ENV="./.scoutflo/env"; else SCOUTFLO_ENV="$HOME/.scoutflo/env"; fi; }
 [ -f "$SCOUTFLO_ENV" ] && . "$SCOUTFLO_ENV" || true
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; SIG_IDX=0
-if [ "$(sh "$TT" "$CFG" signoz kind)" = seq ]; then SIG_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" signoz count)" ]; do [ "$(sh "$TT" "$CFG" signoz label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && SIG_IDX=$_i; _i=$((_i+1)); done; [ -n "$SIG_IDX" ] || { echo "select a signoz target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" signoz kind)" = seq ]; then
+  SIG_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" signoz count)" ]; do [ "$(sh "$TT" "$CFG" signoz label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { SIG_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$SIG_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no signoz target in $CFG; labels: $(sh "$TT" "$CFG" signoz labels | tr '\n' ' ')"; exit 1; }
+fi
 SIG_URL=$(sh "$TT" "$CFG" signoz get "$SIG_IDX" url); SIG_URL="${SIG_URL%/}"
 [ -n "$SIG_URL" ] || { echo "set signoz.url in $CFG"; exit 1; }
 SIG_KEY_VAR=$(sh "$TT" "$CFG" signoz get "$SIG_IDX" api_key_env); SIG_KEY_VAR="${SIG_KEY_VAR:-SIGNOZ_API_KEY}"
@@ -86,7 +90,11 @@ CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml
 SCOUTFLO_ENV="${SCOUTFLO_ENV_FILE:-}"; [ -n "$SCOUTFLO_ENV" ] || { if [ -f "./.scoutflo/env" ]; then SCOUTFLO_ENV="./.scoutflo/env"; else SCOUTFLO_ENV="$HOME/.scoutflo/env"; fi; }
 [ -f "$SCOUTFLO_ENV" ] && . "$SCOUTFLO_ENV" || true
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; SIG_IDX=0
-if [ "$(sh "$TT" "$CFG" signoz kind)" = seq ]; then SIG_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" signoz count)" ]; do [ "$(sh "$TT" "$CFG" signoz label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && SIG_IDX=$_i; _i=$((_i+1)); done; [ -n "$SIG_IDX" ] || { echo "select a signoz target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" signoz kind)" = seq ]; then
+  SIG_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" signoz count)" ]; do [ "$(sh "$TT" "$CFG" signoz label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { SIG_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$SIG_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no signoz target in $CFG; labels: $(sh "$TT" "$CFG" signoz labels | tr '\n' ' ')"; exit 1; }
+fi
 SIG_URL=$(sh "$TT" "$CFG" signoz get "$SIG_IDX" url); SIG_URL="${SIG_URL%/}"
 [ -n "$SIG_URL" ] || { echo "set signoz.url in $CFG"; exit 1; }
 SIG_KEY_VAR=$(sh "$TT" "$CFG" signoz get "$SIG_IDX" api_key_env); SIG_KEY_VAR="${SIG_KEY_VAR:-SIGNOZ_API_KEY}"

@@ -51,7 +51,11 @@ CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml
 SCOUTFLO_ENV="${SCOUTFLO_ENV_FILE:-}"; [ -n "$SCOUTFLO_ENV" ] || { if [ -f "./.scoutflo/env" ]; then SCOUTFLO_ENV="./.scoutflo/env"; else SCOUTFLO_ENV="$HOME/.scoutflo/env"; fi; }
 [ -f "$SCOUTFLO_ENV" ] && . "$SCOUTFLO_ENV" || true
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; NR_IDX=0
-if [ "$(sh "$TT" "$CFG" newrelic kind)" = seq ]; then NR_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" newrelic count)" ]; do [ "$(sh "$TT" "$CFG" newrelic label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && NR_IDX=$_i; _i=$((_i+1)); done; [ -n "$NR_IDX" ] || { echo "select a newrelic target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" newrelic kind)" = seq ]; then
+  NR_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" newrelic count)" ]; do [ "$(sh "$TT" "$CFG" newrelic label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { NR_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$NR_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no newrelic target in $CFG; labels: $(sh "$TT" "$CFG" newrelic labels | tr '\n' ' ')"; exit 1; }
+fi
 NR_ACCT=$(sh "$TT" "$CFG" newrelic get "$NR_IDX" account_id)
 [ -n "$NR_ACCT" ] || { echo "set newrelic.account_id in $CFG"; exit 1; }
 NR_REGION=$(sh "$TT" "$CFG" newrelic get "$NR_IDX" region); NR_REGION="${NR_REGION:-US}"

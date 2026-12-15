@@ -82,7 +82,11 @@ Expected: `reachability: pass -`. A `skipped <reason>` on `metrics` renders the 
 # --- config (from toolkit.yaml) — every block below resolves these itself ---
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 PROM_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" prometheus_url); PROM_URL="${PROM_URL%/}"   # kubernetes.prometheus_url (optional)
@@ -107,7 +111,11 @@ WINDOW="7d"                        # analysis window; tune to your workloads
 OVERPROVISION_RATIO="0.3"          # flag when usage < this fraction of requests over WINDOW; tune
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 PROM_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" prometheus_url); PROM_URL="${PROM_URL%/}"   # kubernetes.prometheus_url (optional)
 # promq QUERY: print the Prometheus answer, or return 1 when the URL is unset or the read failed.
 promq() { [ -n "$PROM_URL" ] || return 1; _q=$(curl -fsSG --max-time 60 "$PROM_URL/api/v1/query" --data-urlencode "query=$1") || return 1; printf '%s' "$_q" | jq -e '.status == "success"' >/dev/null 2>&1 || return 1; printf '%s' "$_q"; }
@@ -209,7 +217,11 @@ the pod spec, then compute the ratio yourself. Label it a snapshot:
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 # Current per-container usage (instantaneous). Header dropped; columns: NAMESPACE POD NAME CPU(cores) MEM(bytes).
@@ -231,7 +243,11 @@ A container with **no** CPU/memory request is scheduled as BestEffort/Burstable 
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 SYS_NS_REGEX="^(kube-system|kube-node-lease|kube-public|gke-|gmp-|gke-managed-)"  # system namespaces excluded from findings
@@ -259,7 +275,11 @@ Two distinct signals on the same object, both billable disk:
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 TMP=$(mktemp -d)
@@ -286,7 +306,11 @@ WINDOW="7d"                        # analysis window; tune to your workloads
 IDLE_PVC_USED_RATIO="0.1"          # flag a PVC when used < this fraction of capacity; tune
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 PROM_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" prometheus_url); PROM_URL="${PROM_URL%/}"   # kubernetes.prometheus_url (optional)
 # promq QUERY: print the Prometheus answer, or return 1 when the URL is unset or the read failed.
 promq() { [ -n "$PROM_URL" ] || return 1; _q=$(curl -fsSG --max-time 60 "$PROM_URL/api/v1/query" --data-urlencode "query=$1") || return 1; printf '%s' "$_q" | jq -e '.status == "success"' >/dev/null 2>&1 || return 1; printf '%s' "$_q"; }
@@ -309,7 +333,11 @@ A statically over-scaled Deployment, or an HPA whose `minReplicas` never lets it
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 SYS_NS_REGEX="^(kube-system|kube-node-lease|kube-public|gke-|gmp-|gke-managed-)"  # system namespaces excluded from findings
@@ -333,7 +361,11 @@ set -eu
 WINDOW="7d"                        # analysis window; tune to your workloads
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 PROM_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" prometheus_url); PROM_URL="${PROM_URL%/}"   # kubernetes.prometheus_url (optional)
 # promq QUERY: print the Prometheus answer, or return 1 when the URL is unset or the read failed.
 promq() { [ -n "$PROM_URL" ] || return 1; _q=$(curl -fsSG --max-time 60 "$PROM_URL/api/v1/query" --data-urlencode "query=$1") || return 1; printf '%s' "$_q" | jq -e '.status == "success"' >/dev/null 2>&1 || return 1; printf '%s' "$_q"; }
@@ -356,7 +388,11 @@ A PV in `Released` (its PVC was deleted but the PV's reclaim policy is `Retain`)
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 PV=$(kubectl --context "$KUBE_CONTEXT" get pv -o json 2>/dev/null) || { echo "COST-K8S-005 unknown: PV read failed"; exit 0; }
@@ -376,7 +412,11 @@ Finished Jobs and their Pods that have no `ttlSecondsAfterFinished` linger indef
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 # Finished Jobs with no TTL to auto-clean them.
@@ -404,7 +444,11 @@ Where the actual cloud dollars are: nodes whose summed pod **requests** (and obs
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 PROM_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" prometheus_url); PROM_URL="${PROM_URL%/}"   # kubernetes.prometheus_url (optional)
@@ -447,7 +491,11 @@ set -eu
 WINDOW="7d"                                                # analysis window; tune to your workloads
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 COST_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" cost_integration_url); COST_URL="${COST_URL%/}"   # kubernetes.cost_integration_url (optional)
 [ -n "$COST_URL" ] || { echo "COST-K8S-008 excluded: kubernetes.cost_integration_url not set"; exit 0; }   # never assume it exists (section 3)
 # Actual allocated spend per namespace over WINDOW (verbatim native $ — context, not a saving).
@@ -467,7 +515,11 @@ set -eu
 WINDOW="7d"                                          # analysis window; tune to your workloads
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 COST_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" cost_integration_url); COST_URL="${COST_URL%/}"   # kubernetes.cost_integration_url (optional)
 [ -n "$COST_URL" ] || { echo "COST-K8S-008 excluded: kubernetes.cost_integration_url not set"; exit 0; }   # never assume it exists (section 3)
 # OpenCost allocation API (default port 9003). totalCost is verbatim actual spend; cpuEfficiency is a ratio.
@@ -497,7 +549,11 @@ It needs no third-party tool: the per-namespace spend comes from the cloud's own
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 WINDOW="7d"                        # the ratio window; must match the basis you report
@@ -533,7 +589,11 @@ customer must make — so report the trade-off, never just the cheaper option.
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 # Capacity type, machine family and zone per node, grouped into pools.
@@ -587,7 +647,11 @@ it sums only figures that already carry a provider-native or indicative source.
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 # The join key is the backing volume handle: a Released PV names both the claim it belonged to
@@ -633,7 +697,11 @@ finding: drop it and say the owner was live.
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 if NP=$(kubectl --context "$KUBE_CONTEXT" get nodepools.karpenter.sh -o json 2>/dev/null); then
@@ -662,7 +730,11 @@ few nodes. Never call Karpenter the lever before that count.
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 K() { kubectl --context "$KUBE_CONTEXT" "$@"; }
@@ -713,7 +785,11 @@ finding:
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 COST_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" cost_integration_url); COST_URL="${COST_URL%/}"   # kubernetes.cost_integration_url (optional)
@@ -737,7 +813,11 @@ fi
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 NODES=$(kubectl --context "$KUBE_CONTEXT" get nodes -o json 2>/dev/null) || { echo "COST-K8S-015 unknown: node read failed"; exit 0; }
@@ -758,7 +838,11 @@ with its owner; schedules are priced in COST-AWS-037.
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 PODS=$(kubectl --context "$KUBE_CONTEXT" get pods -A -o json 2>/dev/null) || { echo "COST-K8S-016 unknown: pod read failed"; exit 0; }
@@ -775,7 +859,11 @@ an arm64 build blocks moving that workload to Graviton nodes.
 set -eu
 CFG="${SCOUTFLO_CONFIG:-}"; [ -n "$CFG" ] || for _c in "./.scoutflo/toolkit.yaml" "$(cat "$HOME/.scoutflo/active-config" 2>/dev/null || true)" "$HOME/.scoutflo/toolkit.yaml"; do [ -f "$_c" ] && { CFG="$_c"; break; }; done; [ -n "$CFG" ] || CFG="$HOME/.scoutflo/toolkit.yaml"
 TT="${CLAUDE_PLUGIN_ROOT:-.}/report-standard/toolkit-targets.sh"; K_IDX=0
-if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then K_IDX=""; _i=0; while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && K_IDX=$_i; _i=$((_i+1)); done; [ -n "$K_IDX" ] || { echo "select a kubernetes target with SCOUTFLO_TARGET"; exit 1; }; fi
+if [ "$(sh "$TT" "$CFG" kubernetes kind)" = seq ]; then
+  K_IDX=""; _i=0
+  while [ "$_i" -lt "$(sh "$TT" "$CFG" kubernetes count)" ]; do [ "$(sh "$TT" "$CFG" kubernetes label "$_i")" = "${SCOUTFLO_TARGET:-}" ] && { K_IDX=$_i; break; }; _i=$((_i+1)); done
+  [ -n "$K_IDX" ] || { echo "SCOUTFLO_TARGET=${SCOUTFLO_TARGET:-} matches no kubernetes target in $CFG; labels: $(sh "$TT" "$CFG" kubernetes labels | tr '\n' ' ')"; exit 1; }
+fi
 KUBE_CONTEXT=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" context)   # kubernetes.context — passed on every kubectl call
 [ -n "$KUBE_CONTEXT" ] || { echo "set kubernetes.context in $CFG; this lane never uses the current kubectl context"; exit 1; }
 PROM_URL=$(sh "$TT" "$CFG" kubernetes get "$K_IDX" prometheus_url); PROM_URL="${PROM_URL%/}"   # kubernetes.prometheus_url (optional)
