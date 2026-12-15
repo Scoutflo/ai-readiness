@@ -988,14 +988,16 @@ PR; the live smoke against a real estate is a hard merge gate (`AGENTS.md`).
   preferred source through a customer-run query imported into `sheets/` (the audit never
   runs Athena or reads export objects), with Cost Explorer as the fallback.
 - **Savings ledger (design only, v0.1.261):** `report-standard/savings-ledger.md` fixes the
-  `scoutflo-cost-ledger/v1` shape built from fields 0.1.257+ runs already write; no skill
-  writes it yet and no gate validates it.
+  `scoutflo-cost-ledger/v1` shape. It reuses the field-method fields 0.1.257+ runs write and
+  proposes one new optional finding field, `resource_ids[]`, as its stable key; no skill
+  writes the ledger yet and no gate validates it.
 - **SSOT:** [report-standard/cost-schema.md](../report-standard/cost-schema.md);
   each provider's deep lane in `skills/audit-cost/references/<provider>-cost.md`.
 - **Guards:** `report-standard/check-cost.sh` (the money-integrity gate:
   schema, savings arithmetic, the never-invent rule) plus
   `tests/test-check-cost.sh`; `skills/doctor/tests/test-cost-read-preflight.sh` (read
-  preflight classification); `tests/test-audit-cost-cur-detect.sh` (exports, split cost,
+  preflight classification) and `tests/test-cost-preflight-redaction.sh` (no bucket name
+  in any output; a re-run replaces its own rows); `tests/test-audit-cost-cur-detect.sh` (exports, split cost,
   denied read stays unknown); `tests/test-cost-aws-036-memory.sh` and
   `tests/test-cost-aws-007-idle-blocked.sh`; `tests/test-check-tracker.sh` (tracker comparison:
   labels, live reads, counts once, computed range); `tests/test-cost-workbook.sh` (workbook, PDF,

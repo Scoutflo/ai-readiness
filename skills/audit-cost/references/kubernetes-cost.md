@@ -756,9 +756,11 @@ in the finding:
 Idle capacity (allocatable nobody requested) and system overhead are their own
 lines in the allocation, never spread silently across namespaces.
 
-**Ranges.** A request cut saves money only when nodes leave. So a rightsizing
-row is `midpoint` with low 0 until COST-K8S-007 and COST-K8S-013 show a node can
-actually go, and stretch = the allocated cost of the freed requests. When
+**Ranges.** A request cut saves money only when nodes leave. A rightsizing row
+carries an open `decision` (see "Who decides"), so until the owner agrees it is
+`open-decision` with realistic 0, as `check-cost.sh` requires. Once the owner
+agrees it is `midpoint` with low 0 until COST-K8S-007 and COST-K8S-013 show a
+node can actually go, and stretch = the allocated cost of the freed requests. When
 consolidation is proven (a pool that drops a stated number of nodes), the row
 becomes the node bill that stops: `measured` if read from the bill, `single-figure`.
 

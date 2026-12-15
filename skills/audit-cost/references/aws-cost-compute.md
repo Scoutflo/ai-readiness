@@ -97,22 +97,26 @@ if R=$(rd COST-AWS-036 aws_cli compute-optimizer get-ec2-instance-recommendation
     else continue; fi
     # The agent publishes memory with whatever dimensions its config appends (InstanceId plus
     # ImageId, InstanceType, AutoScalingGroupName ...). A query must name the exact set, so list
-    # the series that carry this instance first and take the peak over all of them.
-    peak=""
+    # the series that carry this instance first and take the peak over all of them. Each set is
+    # passed as JSON, so a value with a comma or backslash stays one value.
+    peak=""; listed=yes
     if L=$(rd COST-AWS-036 aws_cli cloudwatch list-metrics --namespace CWAgent --metric-name mem_used_percent \
          --dimensions "Name=InstanceId,Value=$id"); then
-      printf '%s' "$L" | jq -r '.Metrics[]? | [.Dimensions[]? | "Name=\(.Name),Value=\(.Value)"] | @tsv' > "${TMPDIR:-/tmp}/cost036.$$"
+      SETS=$(printf '%s' "$L" | jq -c '.Metrics[]? | .Dimensions')
       while IFS= read -r dims; do
         [ -n "$dims" ] || continue
-        # shellcheck disable=SC2086 — one argument per dimension; values never contain tabs
-        set -f; IFS="$(printf '\t')"; set -- $dims; unset IFS; set +f
         if M=$(rd COST-AWS-036 aws_cli cloudwatch get-metric-statistics --namespace CWAgent --metric-name mem_used_percent \
-             --dimensions "$@" --start-time "$START" --end-time "$END" --period 3600 --statistics Maximum); then
+             --dimensions "$dims" --start-time "$START" --end-time "$END" --period 3600 --statistics Maximum); then
           p=$(printf '%s' "$M" | jq '[.Datapoints[]?.Maximum] | max // empty')
           if [ -n "$p" ] && { [ -z "$peak" ] || [ "$(jq -n --argjson a "$p" --argjson b "$peak" '$a > $b')" = true ]; }; then peak=$p; fi
         fi
-      done < "${TMPDIR:-/tmp}/cost036.$$"
-      rm -f "${TMPDIR:-/tmp}/cost036.$$"
+      done <<SETS_END
+$SETS
+SETS_END
+    else listed=no; fi
+    if [ -z "$peak" ] && [ "$listed" = no ]; then
+      echo "COST-AWS-036 $id $cur -> $rec: memory unknown (cloudwatch list-metrics failed); do not apply until memory is read"
+      continue
     fi
     if [ -z "$peak" ]; then
       echo "COST-AWS-036 $id $cur -> $rec: memory not measured (advisor saw memory: $seen); do not apply until memory is measured"
@@ -131,7 +135,9 @@ The agent appends dimensions from its own config (`append_dimensions`,
 series also carries `ImageId` or `InstanceType`. The block lists the series for the
 instance with `list-metrics` and reads each one, so memory that is measured is
 never reported as unmeasured. Windows hosts publish `Memory % Committed Bytes In Use`
-instead; read that metric name for them.
+instead; this block reads only the Linux metric, so a Windows host shows "memory
+not measured" here. Read its peak by hand with that metric name, or record the
+limit.
 
 Where Prometheus scrapes `node_exporter` instead of the CloudWatch agent, the
 same peak is

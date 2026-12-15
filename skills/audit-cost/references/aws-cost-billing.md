@@ -568,12 +568,14 @@ aws_s3() {
   if [ -n "$AWS_PROFILE_CFG" ]; then aws --profile "$AWS_PROFILE_CFG" --region "$S3R" "$@"
   else aws --region "$S3R" "$@"; fi
 }
-ROWS=""; DE_OK=0; CUR_OK=0
+ROWS=""; DE_OK=0; CUR_OK=0; GE_FAIL=0; GE_NAMES=""
 # COST-AWS-059: Data Exports (CUR 2.0, FOCUS). The API answers only in us-east-1.
 if L=$(rd COST-AWS-059 aws_global bcm-data-exports list-exports); then
   DE_OK=1
   for ARN in $(printf '%s' "$L" | jq -r '.Exports[]?.ExportArn // empty'); do
-    G=$(rd COST-AWS-059 aws_global bcm-data-exports get-export --export-arn "$ARN") || { echo "COST-AWS-059 unknown: export $ARN could not be read; the verdict below may miss it"; continue; }
+    EN=$(printf '%s' "$L" | jq -r --arg a "$ARN" '[.Exports[]? | select(.ExportArn == $a) | (.ExportName // $a)][0] // $a')
+    # A listed export that get-export cannot read is counted: the verdicts then say unknown, never "no export".
+    G=$(rd COST-AWS-059 aws_global bcm-data-exports get-export --export-arn "$ARN") || { GE_FAIL=$((GE_FAIL+1)); GE_NAMES="${GE_NAMES:+$GE_NAMES, }$EN"; echo "COST-AWS-059 unknown: export $EN could not be read; the verdict below counts it as unreadable"; continue; }
     ROW=$(printf '%s' "$G" | jq -c '.Export as $e | ($e.DataQuery.TableConfigurations // {}) as $tc
       | ($e.DataQuery.QueryStatement // "") as $q
       | (($tc | keys | .[0]) // ($q | (capture("(?i)from\\s+(?<t>[A-Za-z0-9_]+)")? | .t)) // "unknown") as $table
@@ -602,8 +604,9 @@ if L=$(rd COST-AWS-059 aws_global bcm-data-exports list-exports); then
       if [ -n "$B" ] && P=$(rd COST-AWS-059 aws_s3 s3api list-objects-v2 --bucket "$B" --prefix "$BASE/data/" --delimiter /); then
         LATEST=$(printf '%s' "$P" | jq -r '[.CommonPrefixes[]?.Prefix | (capture("=(?<p>[0-9]{4}-[0-9]{2})/?$")? | .p)] | max // "none"')
       fi
-      ROW=$(printf '%s' "$ROW" | jq -c --arg l "$LATEST" --arg now "$THIS_PERIOD" --arg prev "$PREV_PERIOD" --arg day "$DAY" \
-        '. + {latest_partition: $l, current: (if $l == "unknown" then "unknown"
+      # No dated partition ("none") is not "behind": the FOCUS layout is not verified, so it stays unknown.
+      ROW=$(printf '%s' "$ROW" | jq -c --arg l "$LATEST" --arg now "$THIS_PERIOD" --arg prev "$PREV_PERIOD" --arg day "$DAY" --arg dp "$BASE/data/" \
+        '. + {latest_partition: $l, data_prefix: $dp, current: (if $l == "unknown" or $l == "none" then "unknown"
               elif $l == $now or ($l == $prev and ($day | tonumber) <= 2) then "yes" else "no" end)}')
     fi
     ROWS="$ROWS$ROW
@@ -629,14 +632,19 @@ fi
 [ "$CUR_OK" = 1 ] || echo "COST-AWS-059 unknown: the CUR API could not be read; legacy reports are unknown"
 printf '%s' "$ROWS" | jq -sc '{exports: .}'
 if [ "$DE_OK" = 1 ] || [ "$CUR_OK" = 1 ]; then
-  printf '%s' "$ROWS" | jq -rs --arg now "$THIS_PERIOD" --arg me "$ACCOUNT" --arg de "$DE_OK" --arg cur "$CUR_OK" '
-    (map(select(.kind == "cur2" and .include_resources == "TRUE" and .status != "UNHEALTHY"))) as $c
-    | (map(select(.kind == "focus" and .status != "UNHEALTHY"))) as $f
-    | (map(select(.kind == "legacy-cur" and .include_resources == "TRUE" and .status != "ERROR_PERMISSIONS" and .status != "ERROR_NO_BUCKET"))) as $l
+  printf '%s' "$ROWS" | jq -rs --arg now "$THIS_PERIOD" --arg me "$ACCOUNT" --arg de "$DE_OK" --arg cur "$CUR_OK" \
+    --arg gefail "$GE_FAIL" --arg genames "$GE_NAMES" '
+    # Current first, then the latest dated partition; an undated partition sorts last.
+    def pref: sort_by([(if .current == "yes" then 0 elif .current == "unknown" then 1 else 2 end),
+      ((.latest_partition // "") | if test("^[0-9]{4}-[0-9]{2}$") then -(sub("-"; "") | tonumber) else 0 end)]);
+    (map(select(.kind == "cur2" and .include_resources == "TRUE" and .status != "UNHEALTHY")) | pref) as $c
+    | (map(select(.kind == "focus" and .status != "UNHEALTHY")) | pref) as $f
+    | (map(select(.kind == "legacy-cur" and .include_resources == "TRUE" and .status != "ERROR_PERMISSIONS" and .status != "ERROR_NO_BUCKET")) | pref) as $l
     | (map(select(.kind == "cur2" or .kind == "focus" or .kind == "legacy-cur"))) as $any
     | (if ($c | length) > 0 then "COST-AWS-059 preferred source: CUR 2.0 export \($c[0].name) with resource IDs, \($c[0].granularity) rows, latest partition \($c[0].latest_partition), current: \($c[0].current); give the customer the CUR 2.0 query and import its CSV"
        elif ($f | length) > 0 then "COST-AWS-059 preferred source: FOCUS export \($f[0].name) (\($f[0].table)), latest partition \($f[0].latest_partition), current: \($f[0].current); give the customer the FOCUS query and import its CSV"
        elif ($l | length) > 0 then "COST-AWS-059 preferred source: legacy CUR \($l[0].name) with resource IDs, last delivery \($l[0].last_refreshed // "unknown"); give the customer the query adapted to its Athena table; recommend moving to CUR 2.0"
+       elif ($gefail | tonumber) > 0 then "COST-AWS-059 unknown: \($gefail) export(s) listed (\($genames)) but not readable (grant bcm-data-exports:GetExport); do not recommend a new export until they are read"
        elif ($any | length) > 0 then "COST-AWS-059 an export exists (\([$any[].name] | join(", "))) but none gives per-resource cost: recommend a CUR 2.0 export with resource IDs"
        elif $de == "1" and $cur == "1" then "COST-AWS-059 no CUR 2.0, FOCUS or legacy CUR export visible from this account: Cost Explorer stays the source; recommend a CUR 2.0 export (customer write)"
        else "COST-AWS-059 no export found in the reads that worked; the rest are unknown: Cost Explorer stays the source until the customer confirms" end),
@@ -645,17 +653,20 @@ if [ "$DE_OK" = 1 ] || [ "$CUR_OK" = 1 ]; then
        else empty end),
       (.[] | select(.status == "UNHEALTHY") | "COST-AWS-059 export \(.name) is UNHEALTHY (\(.status_reason // "no reason given")): treat its data as stale"),
       (.[] | select(.current == "no") | "COST-AWS-059 export \(.name) is behind: latest partition \(.latest_partition // "none"), this month is \($now)"),
+      (.[] | select(.latest_partition == "none") | "COST-AWS-059 export \(.name): no BILLING_PERIOD=YYYY-MM partition found under \(.data_prefix // "its prefix"); the partition layout could not be read, so whether it is current is unknown"),
       (.[] | select(.bucket_owner != null and .bucket_owner != "" and .bucket_owner != $me) | "COST-AWS-059 export \(.name) delivers to a bucket owned by another account: the listing may be denied there")'
 fi
 # COST-AWS-060: EKS split cost allocation data. No API reads the opt-in itself;
 # an export that carries the split columns is the readable sign.
 EKS_N=unknown
 if E=$(rd COST-AWS-060 aws_cli eks list-clusters); then EKS_N=$(printf '%s' "$E" | jq '[.clusters[]?] | length'); fi
-printf '%s' "$ROWS" | jq -rs --arg eks "$EKS_N" --arg region "$AWS_REGION_CFG" --arg de "$DE_OK" --arg cur "$CUR_OK" '
+# Split cost allocation is an account-level setting: a region with no cluster does not make it "not applicable".
+printf '%s' "$ROWS" | jq -rs --arg eks "$EKS_N" --arg region "$AWS_REGION_CFG" --arg de "$DE_OK" --arg cur "$CUR_OK" --arg gefail "$GE_FAIL" '
   (map(select((.kind == "cur2" or .kind == "legacy-cur") and .include_split == "TRUE"))) as $s
-  | if $eks == "0" then "COST-AWS-060 not applicable in \($region): no EKS clusters in the target region"
-    elif ($s | length) > 0 then "COST-AWS-060 split cost allocation data is configured in export \($s[0].name)\(if ($s[0].selects_split | not) then ", but its query does not select the split_line_item_* columns" else "" end); confirm rows with the cluster query, then prefer it to Kubecost, OpenCost or Prometheus for per-namespace cost"
+  | if ($s | length) > 0 then "COST-AWS-060 split cost allocation data is configured in export \($s[0].name)\(if ($s[0].selects_split | not) then ", but its query does not select the split_line_item_* columns" else "" end); confirm rows with the cluster query, then prefer it to Kubecost, OpenCost or Prometheus for per-namespace cost"
+    elif ($gefail | tonumber) > 0 then "COST-AWS-060 unknown: \($gefail) listed export(s) could not be read; split cost allocation data may be configured in them"
     elif $de == "0" and $cur == "0" then "COST-AWS-060 unknown: exports could not be read"
+    elif $eks == "0" then "COST-AWS-060 no EKS cluster seen in \($region); clusters in other regions are not checked. Split cost allocation data is not in any visible export: if the account runs EKS in another region, recommend the opt-in and a CUR 2.0 export with split data"
     else "COST-AWS-060 split cost allocation data is not in any visible export (EKS clusters in \($region): \($eks)): recommend the opt-in and a CUR 2.0 export with split data; per-namespace cost continues with COST-K8S-008 and COST-K8S-014" end'
 ```
 
@@ -670,7 +681,18 @@ printf '%s' "$ROWS" | jq -rs --arg eks "$EKS_N" --arg region "$AWS_REGION_CFG" -
   Explorer with the limit line, plus a line for each unhealthy or stale export.
 - One `COST-AWS-060` verdict.
 - A failed read prints `unknown` for that read only. A denied list of exports
-  is never "no export".
+  is never "no export". An export that `list-exports` names but `get-export`
+  cannot read is counted: when nothing else is preferred, COST-AWS-059 says
+  `unknown: N export(s) listed (names) but not readable (grant
+  bcm-data-exports:GetExport)`, COST-AWS-060 is `unknown` too, and the run
+  recommends no new export.
+- When several exports qualify, the preferred one is current first, then the
+  one with the latest partition, so a stale export never wins over a current one.
+- A CUR 2.0 or FOCUS export with no dated `BILLING_PERIOD=YYYY-MM` folder is
+  `current: unknown`, not behind: the run says the partition layout could not be
+  read. (AWS documents this folder naming for exports in general; we have not
+  confirmed it for FOCUS.) "Behind" is said only when a dated partition exists
+  and is old.
 
 **Expected and what it means (COST-AWS-059).**
 
@@ -785,6 +807,11 @@ for Prometheus or CloudWatch Container Insights). It is not in Cost Explorer.
   `measured`. Unused node capacity comes out separately (`unused_usd`): it is
   the cost of capacity no pod asked for, a pointer to COST-K8S-012 bin-packing,
   never a saving by itself.
+- **No EKS cluster in the configured region.** The opt-in is an account-level
+  setting and the run lists clusters in the configured region only. So it says
+  no cluster was seen there, that other regions are not checked, and keeps the
+  recommendation conditional: if the account runs EKS in another region, opt in
+  as below. It never says "not applicable".
 - **Not configured.** A recommendation, the customer's write: the management
   account (or a standalone account) opts in under Cost Management preferences,
   Split cost allocation data, Amazon EKS, then adds split cost allocation data

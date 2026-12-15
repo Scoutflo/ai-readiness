@@ -86,9 +86,11 @@ fi
 [ -n "$REGION" ] || { echo "cost-preflight: aws.region is required; no ambient region is used" >&2; exit 1; }
 [ -n "$LABEL" ] || LABEL=aws
 
-export AWS_PAGER="" AWS_CLI_ERROR_FORMAT=legacy
+# One attempt per read: the CLI's default retries multiply the timeouts across ~27 calls.
+export AWS_PAGER="" AWS_CLI_ERROR_FORMAT=legacy AWS_MAX_ATTEMPTS=1
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/cost-preflight.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT INT TERM
+trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf "$TMP"; exit 130' INT TERM
 : > "$TMP/rows"
 
 # Every call: explicit --region, --profile when one is configured (empty means
@@ -104,7 +106,8 @@ aws_at() {
 
 # err_code FILE: the AWS error code, or empty. Structured fields only.
 err_code() {
-  _c=$(sed -n 's/.*An error occurred (\([A-Za-z0-9_.:-]*\)).*/\1/p' "$1" | head -1)
+  # The FIRST "An error occurred (Code)" decides; a message that repeats the pattern cannot.
+  _c=$(awk 'match($0, /An error occurred \([A-Za-z0-9_.:-]+\)/) { print substr($0, RSTART + 19, RLENGTH - 20); exit }' "$1")
   [ -n "$_c" ] || _c=$(jq -r 'objects | .Code // empty' "$1" 2>/dev/null | head -1 || true)
   printf '%s' "$_c"
 }
@@ -123,6 +126,8 @@ probe() {
   _chk="$1" _scope="$2" _kind="$3" _act="$4" _blk="$5"; shift 6
   if [ "$_scope" = global ]; then _reg=us-east-1; else _reg="$REGION"; fi
   _rc=0
+  # What a hint may show: the command with any bucket name replaced. Names never leave the run.
+  _show=$(printf '%s' "$*" | sed 's/--bucket [^ ]*/--bucket <bucket>/g')
   aws_at "$_reg" "$@" > "$TMP/out" 2> "$TMP/err" || _rc=$?
   if [ "$_rc" -eq 0 ]; then
     case "$_kind" in
@@ -130,11 +135,11 @@ probe() {
         _st=$(jq -r '.status // empty' "$TMP/out" 2>/dev/null || true)
         if [ "$_st" = Active ]; then record "$_chk" PASS - "$_reg" "$_act" "$_blk" "-"
         elif [ -n "$_st" ]; then record "$_chk" NOT-ENROLLED "status=$_st" "$_reg" "$_act" "$_blk" "the customer opts in to Compute Optimizer (free); first recommendations take a day or more"
-        else record "$_chk" ERROR "unparsed" "$_reg" "$_act" "$_blk" "the call succeeded but returned no status; re-run by hand: aws $*"; fi ;;
+        else record "$_chk" ERROR "unparsed" "$_reg" "$_act" "$_blk" "the call succeeded but returned no status; re-run by hand: aws $_show"; fi ;;
       coh-enroll)
         if jq -e '[.items[]?.status] | index("Active")' "$TMP/out" >/dev/null 2>&1; then record "$_chk" PASS - "$_reg" "$_act" "$_blk" "-"
         elif jq -e '.items | type == "array"' "$TMP/out" >/dev/null 2>&1; then record "$_chk" NOT-ENROLLED "not-active" "$_reg" "$_act" "$_blk" "the customer enrolls in Cost Optimization Hub (free); recommendations take a day or more"
-        else record "$_chk" ERROR "unparsed" "$_reg" "$_act" "$_blk" "the call succeeded but returned no items; re-run by hand: aws $*"; fi ;;
+        else record "$_chk" ERROR "unparsed" "$_reg" "$_act" "$_blk" "the call succeeded but returned no items; re-run by hand: aws $_show"; fi ;;
       *) record "$_chk" PASS - "$_reg" "$_act" "$_blk" "-" ;;
     esac
     return 0
@@ -142,7 +147,10 @@ probe() {
   _code=$(err_code "$TMP/err")
   case "$_code" in
     AccessDenied|AccessDeniedException|UnauthorizedOperation|UnauthorizedException|AuthorizationError|Forbidden)
-      record "$_chk" DENIED "$_code" "$_reg" "$_act" "$_blk" "grant $_act (the read package, aws-cost.md section 20); until then these checks are excluded" ;;
+      case "$_chk" in
+        ce-*) record "$_chk" DENIED "$_code" "$_reg" "$_act" "$_blk" "grant $_act (the read package, aws-cost.md section 20), or Cost Explorer is not enabled for this account yet; until then these checks are excluded" ;;
+        *) record "$_chk" DENIED "$_code" "$_reg" "$_act" "$_blk" "grant $_act (the read package, aws-cost.md section 20); until then these checks are excluded" ;;
+      esac ;;
     OptInRequiredException)
       record "$_chk" NOT-ENROLLED "$_code" "$_reg" "$_act" "$_blk" "the customer opts in to Compute Optimizer (free); first recommendations take a day or more" ;;
     SubscriptionRequiredException)
@@ -150,9 +158,9 @@ probe() {
     AWSOrganizationsNotInUseException)
       record "$_chk" NOT-IN-ORG "$_code" "$_reg" "$_act" "$_blk" "the account is not in an organization: a single account, no payer view to read" ;;
     "")
-      record "$_chk" ERROR "exit-$_rc" "$_reg" "$_act" "$_blk" "no AWS error code (timeout, network or CLI problem); re-run by hand: aws $*" ;;
+      record "$_chk" ERROR "exit-$_rc" "$_reg" "$_act" "$_blk" "no AWS error code (timeout, network or CLI problem); re-run by hand: aws $_show" ;;
     *)
-      record "$_chk" ERROR "$_code" "$_reg" "$_act" "$_blk" "not a permission answer; re-run by hand: aws $*" ;;
+      record "$_chk" ERROR "$_code" "$_reg" "$_act" "$_blk" "not a permission answer; re-run by hand: aws $_show" ;;
   esac
 }
 
@@ -277,7 +285,7 @@ if [ -n "$OUT" ]; then
   {
     echo "$HDR"
     # keep rows of other targets from an earlier run into the same folder
-    if [ -f "$CSV" ]; then tail -n +2 "$CSV" | awk -v p="$QL," 'index($0, p) != 1'; fi
+    if [ -f "$CSV" ]; then tail -n +2 "$CSV" | P="$QL," awk 'index($0, ENVIRON["P"]) != 1'; fi
     while IFS="$(printf '\t')" read -r c r e g a b t; do
       printf '%s,%s,%s,%s,%s,%s,%s,%s\n' "$QL" "$(q "$c")" "$(q "$a")" "$(q "$g")" "$(q "$r")" "$(q "$e")" "$(q "$b")" "$(q "$t")"
     done < "$TMP/rows"

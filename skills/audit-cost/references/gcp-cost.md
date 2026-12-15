@@ -1580,12 +1580,6 @@ fi
 GCP_LABEL=$(sh "$TT" "$CFG" gcp label "$GCP_IDX"); GCP_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" project)
 [ -n "$GCP_PROJECT" ] || { echo "gcp target '${GCP_LABEL:-?}' names no project in $CFG; run /scoutflo:connect"; exit 1; }
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1
-if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]; then
-  TOKEN="$(gcloud auth application-default print-access-token)"
-else
-  TOKEN="$(gcloud auth print-access-token)"
-fi
-[ -n "$TOKEN" ] || { echo "COST-GCP-041 unknown: no access token; stop"; exit 1; }
 # Resource-based CUDs in this project, every region. Capture first: a denied read must not look empty.
 if C=$(gcloud compute commitments list --project "$GCP_PROJECT" --format=json 2>/dev/null); then
   printf '%s' "$C" | jq -c '.[] | {name, region: (.region // "" | split("/") | last), status, plan, type, category,
@@ -1595,10 +1589,21 @@ if C=$(gcloud compute commitments list --project "$GCP_PROJECT" --format=json 2>
 else
   echo "COST-GCP-041 unknown: compute.commitments.list denied or Compute API off; covered savings stay behind-commitment until the terms are known"
 fi
-# Spend-based CUDs live on the billing account, not the project.
+# Spend-based CUDs live on the billing account, not the project. The token is fetched only here,
+# so a token failure makes just this part unknown; the resource-based read above has already run.
 BA=$(gcloud billing projects describe "$GCP_PROJECT" --format='value(billingAccountName)' 2>/dev/null || true)
+TOKEN=""
+if [ -n "$BA" ]; then
+  if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]; then
+    TOKEN=$(gcloud auth application-default print-access-token 2>/dev/null || true)
+  else
+    TOKEN=$(gcloud auth print-access-token 2>/dev/null || true)
+  fi
+fi
 if [ -z "$BA" ]; then
   echo "COST-GCP-041 unknown: billing account not readable from this project; ask the billing admin for the 'Committed use discounts (CUDs)' page CSV"
+elif [ -z "$TOKEN" ]; then
+  echo "COST-GCP-041 unknown: no access token for the spend-based orders read; spend-based commitments not known"
 elif O=$(curl -fsS --max-time 30 -H "Authorization: Bearer ${TOKEN}" -H "x-goog-user-project: ${GCP_PROJECT}" \
           "https://cloudcommerceconsumerprocurement.googleapis.com/v1/${BA}/orders?pageSize=200" 2>/dev/null) \
      && printf '%s' "$O" | jq -e 'type == "object"' >/dev/null 2>&1; then
@@ -1638,7 +1643,9 @@ GCP_LABEL=$(sh "$TT" "$CFG" gcp label "$GCP_IDX"); GCP_PROJECT=$(sh "$TT" "$CFG"
 BILLING_DATASET=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_bq_dataset)
 BILLING_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_project); [ -n "$BILLING_PROJECT" ] || BILLING_PROJECT="$GCP_PROJECT"
 [ -n "$BILLING_DATASET" ] || { echo "COST-GCP-042: gcp target '${GCP_LABEL}' has no billing_bq_dataset; no export is configured here, so the billing area is at most partial"; exit 0; }
-if T=$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null); then
+# bq ls lists 50 items by default; ask for more and say so when the cap is hit.
+if T=$(bq ls --project_id="$BILLING_PROJECT" --format=json --max_results=1000 "$BILLING_DATASET" 2>/dev/null); then
+  printf '%s' "$T" | jq -r 'if length >= 1000 then "COST-GCP-042: table list hit 1000 items and may be partial; an absent export below is unknown, not absent" else empty end'
   printf '%s' "$T" | jq -r '[.[].tableReference.tableId] as $t
     | "standard: \([$t[] | select(startswith("gcp_billing_export_v1_"))] | join(",") | if . == "" then "absent" else . end)",
       "detailed: \([$t[] | select(startswith("gcp_billing_export_resource_v1_"))] | join(",") | if . == "" then "absent" else . end)",
@@ -1655,9 +1662,10 @@ else
   echo "COST-GCP-042 unknown: bq ls denied on ${BILLING_DATASET}; export presence not known"
 fi
 # FOCUS lives in its own immutable dataset in the project chosen at setup.
-if D=$(bq ls --project_id="$BILLING_PROJECT" --format=json 2>/dev/null); then
-  printf '%s' "$D" | jq -r '[.[].datasetReference.datasetId | select(startswith("gcp_billing_immutable_"))]
-    | if length == 0 then "focus: absent in this project (it may sit in another FinOps project; ask)" else "focus dataset(s): \(join(","))" end'
+if D=$(bq ls --project_id="$BILLING_PROJECT" --format=json --max_results=1000 2>/dev/null); then
+  printf '%s' "$D" | jq -r 'length as $n | [.[].datasetReference.datasetId | select(startswith("gcp_billing_immutable_"))]
+    | if length == 0 and $n >= 1000 then "focus: unknown (dataset list hit 1000 items and may be partial)"
+      elif length == 0 then "focus: absent in this project (it may sit in another FinOps project; ask)" else "focus dataset(s): \(join(","))" end'
 else
   echo "COST-GCP-042 unknown: dataset list denied in ${BILLING_PROJECT}"
 fi
@@ -1700,7 +1708,7 @@ bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --dry_run \
    FROM `'"${BILLING_PROJECT}.${BILLING_DATASET}.${BILLING_TABLE}"'`
   WHERE invoice.month = FORMAT_DATE("%Y%m", DATE_SUB(DATE_TRUNC(CURRENT_DATE(), MONTH), INTERVAL 1 MONTH))
   GROUP BY 1, 2, 3' 2>/dev/null \
-  || echo "COST-GCP-043 unknown: dry run refused (no bigquery.jobs.create in ${BILLING_PROJECT}, or the table is not readable)"
+  || { echo "COST-GCP-043 unknown: dry run refused (no bigquery.jobs.create in ${BILLING_PROJECT}, or the table is not readable)"; exit 0; }
 echo "COST-GCP-043: table ${BILLING_PROJECT}.${BILLING_DATASET}.${BILLING_TABLE}; hand over the customer-run queries in section 14h with this size"
 ```
 

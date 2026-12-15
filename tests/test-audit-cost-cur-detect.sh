@@ -20,21 +20,26 @@ case " $* " in
   *' list-exports '*)
     [ "${MODE}" = denied ] && exit 254
     [ "${MODE}" = none ] && { echo '{"Exports":[]}'; exit 0; }
+    [ "${MODE}" = twocur ] && { echo '{"Exports":[{"ExportArn":"arn:stub:export/curold","ExportName":"cur-old"},{"ExportArn":"arn:stub:export/cur","ExportName":"cur-two"}]}'; exit 0; }
     echo '{"Exports":[{"ExportArn":"arn:stub:export/cur","ExportName":"cur-two"},{"ExportArn":"arn:stub:export/focus","ExportName":"focus-one"}]}' ;;
   *' get-export '*'arn:stub:export/cur'*)
-    split=TRUE; [ "${MODE}" = nosplit ] && split=FALSE
-    jq -cn --arg s "$split" '{Export:{Name:"cur-two",DataQuery:{QueryStatement:"SELECT line_item_resource_id, split_line_item_split_cost FROM COST_AND_USAGE_REPORT",
+    [ "${MODE}" = gefail ] && exit 254
+    split=TRUE; case "${MODE}" in nosplit|noeks) split=FALSE ;; esac
+    name=cur-two; pfx=cur/; case " $* " in *'export/curold '*) name=cur-old; pfx=old/ ;; esac
+    jq -cn --arg s "$split" --arg n "$name" --arg p "$pfx" '{Export:{Name:$n,DataQuery:{QueryStatement:"SELECT line_item_resource_id, split_line_item_split_cost FROM COST_AND_USAGE_REPORT",
       TableConfigurations:{COST_AND_USAGE_REPORT:{TIME_GRANULARITY:"DAILY",INCLUDE_RESOURCES:"TRUE",INCLUDE_SPLIT_COST_ALLOCATION_DATA:$s}}},
-      DestinationConfigurations:{S3Destination:{S3Bucket:"stub-bucket",S3Prefix:"cur/",S3Region:"REGION-S3",S3OutputConfigurations:{Format:"PARQUET",Overwrite:"OVERWRITE_REPORT",OutputType:"CUSTOM",Compression:"PARQUET"}}},
+      DestinationConfigurations:{S3Destination:{S3Bucket:"stub-bucket",S3Prefix:$p,S3Region:"REGION-S3",S3OutputConfigurations:{Format:"PARQUET",Overwrite:"OVERWRITE_REPORT",OutputType:"CUSTOM",Compression:"PARQUET"}}},
       RefreshCadence:{Frequency:"SYNCHRONOUS"}},ExportStatus:{StatusCode:"HEALTHY",LastRefreshedAt:"stub-time"}}' ;;
   *' get-export '*'arn:stub:export/focus'*)
     echo '{"Export":{"Name":"focus-one","DataQuery":{"QueryStatement":"SELECT BilledCost, EffectiveCost, ResourceId FROM FOCUS_1_0_AWS"},"DestinationConfigurations":{"S3Destination":{"S3Bucket":"stub-bucket","S3Prefix":"","S3Region":"REGION-S3","S3OutputConfigurations":{"Format":"PARQUET","Overwrite":"OVERWRITE_REPORT","OutputType":"CUSTOM","Compression":"PARQUET"}}}},"ExportStatus":{"StatusCode":"UNHEALTHY","StatusReason":"INSUFFICIENT_PERMISSION"}}' ;;
   *' list-objects-v2 '*)
     case " $* " in *'--prefix cur/cur-two/data/ '*)
       printf '{"CommonPrefixes":[{"Prefix":"cur/cur-two/data/BILLING_PERIOD=2001-01/"},{"Prefix":"cur/cur-two/data/BILLING_PERIOD=%s/"}]}\n' "$NOW" ;;
-      *) echo '{"CommonPrefixes":[{"Prefix":"focus-one/data/BILLING_PERIOD=2001-01/"}]}' ;; esac ;;
+      *'--prefix old/cur-old/data/ '*) echo '{"CommonPrefixes":[{"Prefix":"old/cur-old/data/BILLING_PERIOD=2001-01/"}]}' ;;
+      *) [ "${MODE}" = focusnone ] && { echo '{"CommonPrefixes":[{"Prefix":"focus-one/data/metadata/"}]}'; exit 0; }
+         echo '{"CommonPrefixes":[{"Prefix":"focus-one/data/BILLING_PERIOD=2001-01/"}]}' ;; esac ;;
   *' describe-report-definitions '*) echo '{"ReportDefinitions":[]}' ;;
-  *' list-clusters '*) echo '{"clusters":["stub-cluster"]}' ;;
+  *' list-clusters '*) [ "${MODE}" = noeks ] && { echo '{"clusters":[]}'; exit 0; }; echo '{"clusters":["stub-cluster"]}' ;;
   *) echo '{}' ;;
 esac
 STUB
@@ -67,4 +72,27 @@ printf '%s\n' "$OUT" | grep -q "COST-AWS-059 limit: Cost Explorer gives resource
 : > "$W/log"; OUT=$(run denied) || fail "block failed: $OUT"
 printf '%s\n' "$OUT" | grep -q "COST-AWS-059 unknown: Data Exports could not be read" || fail "denied list not unknown: $OUT"
 printf '%s\n' "$OUT" | grep -q "COST-AWS-059 no CUR 2.0" && fail "denied list read as no export"
+# A listed export that get-export cannot read is unknown, never "no export, create one".
+: > "$W/log"; OUT=$(run gefail) || fail "block failed: $OUT"
+printf '%s\n' "$OUT" | grep -q "COST-AWS-059 unknown: 1 export(s) listed (cur-two) but not readable (grant bcm-data-exports:GetExport)" \
+  || fail "unreadable export not reported unknown: $OUT"
+printf '%s\n' "$OUT" | grep -q "COST-AWS-060 unknown: 1 listed export(s) could not be read" || fail "060 not unknown on unreadable export: $OUT"
+printf '%s\n' "$OUT" | grep -qi "recommend a CUR 2.0 export\|recommend the opt-in" && fail "recommended an export although one exists but is unreadable: $OUT"
+
+# A current export is preferred over a stale one listed first.
+: > "$W/log"; OUT=$(run twocur) || fail "block failed: $OUT"
+printf '%s\n' "$OUT" | grep -q "COST-AWS-059 preferred source: CUR 2.0 export cur-two .*current: yes" || fail "stale export preferred over current: $OUT"
+printf '%s\n' "$OUT" | grep -q "COST-AWS-059 export cur-old is behind" || fail "stale export not named: $OUT"
+
+# No dated partition is unknown, not behind.
+: > "$W/log"; OUT=$(run focusnone) || fail "block failed: $OUT"
+printf '%s\n' "$OUT" | grep -q "COST-AWS-059 export focus-one is behind" && fail "undated FOCUS partition called behind: $OUT"
+printf '%s\n' "$OUT" | grep -q "COST-AWS-059 export focus-one: no BILLING_PERIOD=YYYY-MM partition found under focus-one/data/; the partition layout could not be read" \
+  || fail "undated partition not reported unknown: $OUT"
+
+# No cluster in the configured region is not "not applicable": the opt-in is account-level.
+: > "$W/log"; OUT=$(run noeks) || fail "block failed: $OUT"
+printf '%s\n' "$OUT" | grep -q "not applicable" && fail "060 says not applicable for a region with no cluster: $OUT"
+printf '%s\n' "$OUT" | grep -q "COST-AWS-060 no EKS cluster seen in REGION-ONE; clusters in other regions are not checked.*if the account runs EKS in another region" \
+  || fail "060 region scope not stated: $OUT"
 echo "PASS: COST-AWS-059/060 detect exports read-only, prefer them, and keep a denied read unknown"

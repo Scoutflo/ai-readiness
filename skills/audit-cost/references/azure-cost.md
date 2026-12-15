@@ -481,7 +481,7 @@ printf '%s' "$CM_RESULT" | jq -e '.properties.columns | type=="array"' >/dev/nul
 printf '%s' "$CM_RESULT" | jq '{columns: [.properties.columns[].name], rows: .properties.rows}'
 ```
 
-**Expected & failure meaning.** The response's `rows` carry the subscription's month-to-date `PreTaxCost` with its currency column — report the provider's own total **verbatim** as context, with its currency and the `MonthToDate` window, on its own COST-AZ-020 line. **Never** sum it into the savings total, and **never** blend two subscriptions' totals into one number (report each scope's total separately). A `403` → `excluded` with the doctor's reason. A persistent `429` after the section 4 backoff → `blocked, reason: "Cost Management throttled (429) after retries"` — never a guessed or `0` figure. Present spend as spend; mixing it into savings misleads a budget conversation.
+**Expected & failure meaning.** The response's `rows` carry the subscription's month-to-date `PreTaxCost` with its currency column — report the provider's own total **verbatim** as context, with its currency and the `MonthToDate` window, on its own COST-AZ-020 line. **Never** sum it into the savings total, and **never** blend two subscriptions' totals into one number (report each scope's total separately). A `403` → `excluded` with the doctor's reason. A persistent `429` after the section 4 backoff → `blocked, reason: "Cost Management throttled (429) after retries"` — never a guessed or `0` figure. On a Microsoft Customer Agreement subscription that names the column `Cost` or `CostUSD`, the `PreTaxCost` body is refused and the row is `blocked`, never a figure; change the aggregation's `name` to `Cost` and re-run (section 14g, COST-AZ-028). Present spend as spend; mixing it into savings misleads a budget conversation.
 
 ## 11. Presence facts via Resource Graph (COST-AZ-021 to COST-AZ-025)
 
@@ -769,7 +769,11 @@ if R=$(arm_list "https://management.azure.com/providers/Microsoft.Capacity/reser
   printf '%s' "$R" | jq -c --arg sub "/subscriptions/$SUB" '.[] | select(.properties.archived != true) | {name: .properties.displayName, sku: .sku.name,
      type: .properties.reservedResourceType, state: .properties.provisioningState, term: .properties.term,
      expires: .properties.expiryDateTime, renew: .properties.renew, scope: .properties.appliedScopeType,
-     covers_this_subscription: (.properties.appliedScopeType == "Shared" or ((.properties.appliedScopeProperties.subscriptionId // "") | ascii_downcase) == ($sub | ascii_downcase) or ([.properties.appliedScopes[]? | ascii_downcase | startswith($sub | ascii_downcase)] | any)),
+     covers_this_subscription: (([.properties.appliedScopeProperties.subscriptionId, .properties.appliedScopeProperties.resourceGroupId,
+         .properties.appliedScopes[]?] | map(select(. != null and . != "") | ascii_downcase)) as $ids
+       | (if ($ids | map(. == ($sub | ascii_downcase) or startswith(($sub | ascii_downcase) + "/")) | any) then true
+          elif .properties.appliedScopeType == "Single" and ($ids | length) > 0 then false
+          else "unknown" end)),
      util_30d: ([.properties.utilization.aggregates[]? | select(.grain == 30) | .value][0])}'
   printf '%s' "$R" | jq -r 'if length == 0 then "COST-AZ-026: no reservations visible to this identity (read succeeded; without tenant Reservations Reader this is not proof there are none)" else empty end'
 else
@@ -911,7 +915,12 @@ of these instead:
 **Expected and what it means.**
 
 - `COST-AZ-026`: each reservation or savings plan that covers this subscription
-  sets `behind-commitment` with `expires` on the savings it covers. `renew: true`
+  sets `behind-commitment` with `expires` on the savings it covers.
+  `covers_this_subscription` is `true` only when the scope names this
+  subscription (or a resource group in it), `false` only for a `Single` scope whose IDs name
+  another subscription, and `unknown` for `Shared` and `ManagementGroup` scopes,
+  whose member subscriptions this block does not resolve. Treat `unknown` as
+  covering: the saving stays `behind-commitment`, never `this-quarter`. `renew: true`
   is a decision to record. A 30-day utilization well under 100% goes to the
   commitment owner. `unknown` is a coverage gap, never "none".
 - `COST-AZ-027`: `focus: present` means per-resource billed and amortized cost
@@ -920,4 +929,9 @@ of these instead:
   customer sends the CSV.
 - `COST-AZ-028`: the `ActualCost` total sets `observed_monthly_spend` (with its
   currency and "last month"); the amortized split shows how much runs under a
-  commitment. Never sum a saving above the billed spend of its service.
+  commitment. Some Microsoft Customer Agreement subscriptions name the cost
+  column `Cost` or `CostUSD` rather than `PreTaxCost`. A query that names a
+  column the scope lacks is refused, and the block prints `unknown`, never a
+  figure. To read such a subscription, change `"name":"PreTaxCost"` in both
+  bodies to `Cost` (billing currency; `CostUSD` only when a USD figure is
+  wanted) and run it again. The same applies to the COST-AZ-020 body. Never sum a saving above the billed spend of its service.

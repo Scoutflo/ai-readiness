@@ -21,14 +21,14 @@ One file per target, beside the dated runs and never inside one:
 Each run reads it, appends events and rewrites it. A run never deletes an entry or
 an event. A correction is a new event with its reason.
 
-## What each run must already carry (so the ledger can start later)
+## What each run must carry (so the ledger can start later)
 
-Nothing new is required of `findings.json`. The ledger is built from fields that
-0.1.257 and later runs already write:
+Most of what the ledger needs, 0.1.257 and later runs already write. One field is
+missing, and it is the key:
 
 | Ledger needs | Comes from |
 | --- | --- |
-| A stable key | finding `id` plus the resource in `affected` (an ID or ARN, never a display name) |
+| A stable key | **Not yet written.** `affected` is free text that often carries the size or type (`"vol-0a1 (100GB gp3)"`), so it changes after exactly the resize the ledger tracks, and one finding can list many resources. The implementation adds an optional `resource_ids[]` to each cost finding: the provider's own IDs or ARNs, with no size or type. The key is finding `id` plus one of those IDs. This is a schema change, so it is proposed here and made with the implementation |
 | What we promised | `savings_range` (`low`, `realistic`, `stretch`, `rule`) and `figure_label` |
 | When it can land | `timing` and, for an open decision, `decision.owner` and `decision.due` |
 | What it waits on | `gate` |
@@ -50,7 +50,7 @@ Nothing new is required of `findings.json`. The ledger is built from fields that
       "title": "Rightsize the reporting server",
       "proposed_on": "2026-01-15",
       "promised": {"low": 200, "realistic": 300, "stretch": 400, "rule": "midpoint", "figure_label": "provider-quoted"},
-      "timing": "this_quarter",
+      "timing": "this-quarter",
       "owner": "the platform owner",
       "status": "verified",
       "events": [
@@ -74,7 +74,7 @@ Nothing new is required of `findings.json`. The ledger is built from fields that
 
 | Field | Meaning |
 | --- | --- |
-| `key` | `finding_id` + `|` + `resource`. The same recommendation on the same resource in a later run is the same entry |
+| `key` | `finding_id` + `|` + `resource`, where `resource` is one entry of the proposed `resource_ids[]`. The same recommendation on the same resource in a later run is the same entry |
 | `proposed_on` | The `run_date` of the first run that counted it |
 | `promised` | Copied once from that run. Later runs never rewrite it. A revised figure is a `revised` event with the new range and its reason |
 | `status` | `proposed`, `accepted`, `applied`, `verified`, `realised`, `rejected`, `reverted`, `superseded` or `gone` (see below) |
