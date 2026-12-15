@@ -960,11 +960,21 @@ PR; the live smoke against a real estate is a hard merge gate (`AGENTS.md`).
   record. The native headline total is unchanged; a duplicate row never
   carries a native figure. Each `AWSOPT` check names its `COST-AWS` source
   (audit-aws `aws-cost-checks.md` section 0).
+- **Workbook and one-page summary (v0.1.259 and later):** after `check-cost.sh`
+  passes, `report-standard/cost-workbook.py write` reads `findings.json` and the
+  run's inventory CSVs in `sheets/`, writes the derived sheets as CSVs beside them,
+  and renders `cost-workbook.xlsx` (values only, never a formula) and
+  `cost-summary.pdf` (one page). It refuses when `savings_build_up` does not
+  equal its counted rows. The CSVs stay the source and the fallback: no `python3`
+  means no workbook, never an incomplete run. `read-tracker` reads a customer's
+  own `.xlsx`/`.csv` tracker as declared context (saved values only). Sheet
+  columns: `skills/audit-cost/references/workbook.md`.
 - **SSOT:** [report-standard/cost-schema.md](../report-standard/cost-schema.md);
   each provider's deep lane in `skills/audit-cost/references/<provider>-cost.md`.
 - **Guards:** `report-standard/check-cost.sh` (the money-integrity gate:
   schema, savings arithmetic, the never-invent rule) plus
-  `tests/test-check-cost.sh`; `ci/multi-target-consumer-check.sh` (the
+  `tests/test-check-cost.sh`; `tests/test-cost-workbook.sh` (workbook, PDF,
+  refusal, CSV formula neutralising, tracker reader); `ci/multi-target-consumer-check.sh` (the
   cost-analysis glob shape); selftest: the audit-cost stays-`scoutflo-cost/v1`
   case and the cost-analysis suite (`skills/cost-analysis/tests/`).
 

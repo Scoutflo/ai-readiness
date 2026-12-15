@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.259
+
+`audit-cost` now leaves a finance workbook and a one-page executive summary
+beside `findings.json`: `cost-workbook.xlsx` (priority plan, findings, savings
+build-up, coverage, decisions pending, reliability risks, then one sheet per
+inventory the run read: servers, EKS workloads, disks, buckets, databases, log
+groups, image repositories, functions, advisor results) and `cost-summary.pdf`.
+Each sheet is also a CSV in `sheets/`, which stays the source and the fallback.
+The writer uses the Python 3 standard library only, writes values and never
+formulas, and refuses to write a workbook whose totals do not tie to their
+rows. The same tool reads a customer's own cost tracker (`.xlsx` or `.csv`)
+under loose headers, saved values only, so the run can reuse its owners and
+check its "done" items live. The FAQ now explains why savings are a range.
+
 ## 0.1.258
 
 `audit-aws` scores nine reliability risks that a full cost audit kept finding

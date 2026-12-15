@@ -103,6 +103,10 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
+**0.1.259** gives the cost audit a finance workbook (`cost-workbook.xlsx`,
+one sheet per view and inventory) and a one-page executive PDF, and reads
+your own cost tracker from `.xlsx` or `.csv`.
+
 **0.1.258** adds nine reliability checks to `audit-aws` (disk fullness per
 filesystem, NAT saturation, backups, GuardDuty on EKS, Security Hub, budgets,
 cache memory, EKS zone spread, flow logs) and points its cost list at
