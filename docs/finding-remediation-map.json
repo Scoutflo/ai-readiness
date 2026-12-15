@@ -202,6 +202,42 @@
       "setup_skill": "setup-aws",
       "anchor": "fix-alert-routing"
     },
+    "AWS-066": {
+      "setup_skill": "setup-aws",
+      "anchor": "add-compute-health-alarms"
+    },
+    "AWS-067": {
+      "setup_skill": "setup-aws",
+      "anchor": "add-compute-health-alarms"
+    },
+    "AWS-068": {
+      "setup_skill": "setup-aws",
+      "anchor": "add-compute-health-alarms"
+    },
+    "AWS-069": {
+      "setup_skill": "setup-aws",
+      "anchor": "enable-account-observability"
+    },
+    "AWS-070": {
+      "setup_skill": "setup-aws",
+      "anchor": "enable-account-observability"
+    },
+    "AWS-071": {
+      "setup_skill": "setup-aws",
+      "anchor": "enable-account-observability"
+    },
+    "AWS-072": {
+      "setup_skill": "setup-aws",
+      "anchor": "harden-managed-databases"
+    },
+    "AWS-073": {
+      "setup_skill": "setup-aws",
+      "anchor": "fix-uptime-coverage"
+    },
+    "AWS-074": {
+      "setup_skill": "setup-aws",
+      "anchor": "enable-account-observability"
+    },
     "AZR-001": {
       "setup_skill": "setup-azure",
       "anchor": "create-and-wire-an-action-group"

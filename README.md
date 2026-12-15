@@ -103,6 +103,11 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
+**0.1.258** adds nine reliability checks to `audit-aws` (disk fullness per
+filesystem, NAT saturation, backups, GuardDuty on EKS, Security Hub, budgets,
+cache memory, EKS zone spread, flow logs) and points its cost list at
+`audit-cost`.
+
 **0.1.257** brings the cost audit to field depth: ranges with a stated rule,
 totals that tie to the rows, an approved scope and coverage grades, 31 new AWS
 and 6 new EKS cost checks, and one access request on day one.
@@ -264,8 +269,8 @@ Credentials come from your environment, configured provider authentication or th
 | `/scoutflo:audit-digitalocean` | App Platform, managed databases, uptime checks, alert routing |
 | `/scoutflo:audit-gcp` | Cloud Monitoring, uptime checks, GKE telemetry, logging, load-balancer health |
 | `/scoutflo:audit-azure` | Azure Monitor alerts + action groups, AKS (Container Insights, managed Prometheus), Log Analytics, VM/VMSS, App Gateway/LB; non-scored Azure cost |
-| `/scoutflo:audit-aws` | CloudWatch alarms, SNS routing, EC2/ECS/EKS/Lambda/RDS health, uptime, log forwarding — plus a separate, non-scored **Cost & Resource Optimization** report sourced from AWS's own Compute Optimizer / Cost Explorer / Trusted Advisor |
-| `/scoutflo:audit-cost` | Deep, cross-provider cloud cost — rightsizing, idle/unattached resources, commitment coverage, over-provisioned Kubernetes requests, per-project/cluster/node-pool/namespace attribution from the billing export, and **cost per unit of delivered value** when declared — ranked by each provider's **own** dollar figures (never invented). Spend that billed but could not be assessed is named, so a clean result is never mistaken for a clean estate. A separate ranked-savings report, not a 0–100 score |
+| `/scoutflo:audit-aws` | CloudWatch alarms, SNS routing, EC2/ECS/EKS/Lambda/RDS health, uptime, log forwarding, plus risks a cost audit finds (filesystems near full, saturated NAT instances, missing backups, budgets, cache memory, EKS zone spread) — plus a separate, non-scored **Cost & Resource Optimization** report sourced from AWS's own Compute Optimizer / Cost Explorer / Trusted Advisor |
+| `/scoutflo:audit-cost` | Deep, cross-provider cloud cost — rightsizing, idle/unattached resources, commitment coverage, over-provisioned Kubernetes requests, per-project/cluster/node-pool/namespace attribution from the billing export, reseller billing, savings ranges that tie to their rows, and **cost per unit of delivered value** when declared — ranked by each provider's **own** dollar figures (never invented). Spend that billed but could not be assessed is named, so a clean result is never mistaken for a clean estate. A separate ranked-savings report, not a 0–100 score |
 
 **Setups** — fix what an audit found. Always: announce the exact change → wait for your yes → apply it → re-read the object to prove it landed:
 

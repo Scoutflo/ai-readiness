@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.258
+
+`audit-aws` scores nine reliability risks that a full cost audit kept finding
+(`AWS-066` to `AWS-074`): a filesystem near full (judged per filesystem, never
+per server), a saturated NAT instance, servers holding state with no backup,
+GuardDuty runtime monitoring off on EKS, Security Hub on a single standard, no
+budget or cost anomaly monitor, a cache at full memory with evictions, EKS
+nodes in only two zones, and flow logs that record only rejected traffic. A
+failed read is `blocked`; a feature the team never adopted is `not-in-scope`.
+Each `AWSOPT` cost check now names the `audit-cost` check (`COST-AWS`) that is
+its single source; deeper cost work runs in `/scoutflo:audit-cost`.
+
 ## 0.1.257
 
 `audit-cost` now follows the method of a full field cost audit:

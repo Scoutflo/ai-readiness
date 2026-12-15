@@ -349,6 +349,10 @@ Commands in section 9. Assess AWS-040 only after proving Route53 is authoritativ
 
 Commands in section 10. CloudWatch Logs subscription filters and `retentionInDays` provide technical evidence for AWS-050/AWS-051. Any sampled inspection reports `sampled/eligible`, its selection rule, and the uninspected count; it never generalizes a subset to all log groups. AWS-055 is separate: ownership, policy intent, and accepted retention require a cited runbook, policy, repository record, or owner response. AWS metadata and tags cannot prove those decisions; without decision evidence mark AWS-055 `blocked`, not failed. CloudTrail, Config, Flow Logs, and log anomaly detectors remain technical checks AWS-052 to AWS-056 as detailed in section 10.
 
+## Phase 8 (continued): Reliability risks the cost work surfaces (AWS-066 to AWS-074)
+
+Commands in section 10A. These were found during a full cost audit and are reliability, not money. Judge disk fullness per filesystem and never per server (`AWS-066`); a NAT instance's size by its CPU, credits and network (`AWS-067`); backups only for servers that hold state (`AWS-068`); GuardDuty runtime monitoring where EKS exists (`AWS-069`); Security Hub standards where it is on (`AWS-070`); budgets and anomaly monitors (`AWS-071`); cache memory with evictions (`AWS-072`); EKS node zone spread (`AWS-073`); and whether flow logs can attribute traffic (`AWS-074`). Each read that fails is `blocked`; a missing feature the team never adopted is `not-in-scope`, not a fail. Phases 5, 6 and 7 own the categories these IDs sit in.
+
 ## Phase 9: Coverage matrix and topology readiness
 
 Fill one row per critical service using the per-service queries in section 11 and the check-result vocabulary (`pass`, `partial`, `fail`, `blocked`, `not-in-scope`):
@@ -371,7 +375,7 @@ Runs on the large path only (see [Estate sizing](#estate-sizing) above). All sta
 
 ## Phase 10: Cost and Resource Optimization (not scored)
 
-Full check catalog in [references/aws-cost-checks.md](references/aws-cost-checks.md), finding IDs `AWSOPT-NNN`. This section never appears in `score.categories`, `score.excluded`, or `checks[]`; it was never a readiness-scoring candidate, the same way Scoutflo Topology Readiness is reported and never scored. Its findings still live in the normal `findings[]` array (so history, lifecycle, and exemptions all apply unmodified) and always carry `scoring_scope: "non-scored"` and `points_recoverable: 0`.
+Full check catalog in [references/aws-cost-checks.md](references/aws-cost-checks.md), finding IDs `AWSOPT-NNN`. Each `AWSOPT` check maps to a `COST-AWS` check in `audit-cost`, which is the single source for AWS cost commands and rules (the mapping is in that file's section 0); deeper cost work runs in `/scoutflo:audit-cost`. This section never appears in `score.categories`, `score.excluded`, or `checks[]`; it was never a readiness-scoring candidate, the same way Scoutflo Topology Readiness is reported and never scored. Its findings still live in the normal `findings[]` array (so history, lifecycle, and exemptions all apply unmodified) and always carry `scoring_scope: "non-scored"` and `points_recoverable: 0`.
 
 Source discipline, the same "errors are evidence, never invent" principle applied to cost: prefer AWS's own recommendation engines over hand-rolled heuristics.
 
