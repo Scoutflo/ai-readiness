@@ -97,7 +97,8 @@ cmd_sync() {
   jq -e '.schema == "scoutflo-cost/v1"' "$F" >/dev/null 2>&1 || refuse "$F is not a scoutflo-cost/v1 findings file"
   RD=$(jq -r '.run_date // ""' "$F")
   is_date "$RD" || refuse "findings.json run_date '$RD' is not YYYY-MM-DD"
-  BAD=$(jq -r '.findings[] | select((.savings_range // null) != null and (.double_count_of // null) == null and (.resource_ids // null) != null)
+  BAD=$(jq -r '.findings[] | select(((.savings_range // null) != null and (.double_count_of // null) == null) or ((.intent // {}).applied == true))
+        | select((.resource_ids // null) != null)
         | select((.resource_ids | type) != "array" or any(.resource_ids[]; (type != "string") or test("^$|[\\s,|]")))
         | .id' "$F")
   [ -z "$BAD" ] || refuse "resource_ids must be non-empty strings with no whitespace, comma or bar: $(echo $BAD)"
@@ -124,12 +125,32 @@ cmd_sync() {
 
   jq -r '.findings[] | select((.savings_range // null) != null and (.double_count_of // null) == null and ((.resource_ids // []) | length) == 0)
          | "LEDGER-SKIP \(.id): no resource_ids"' "$F"
+  jq -r '.findings[] | select((.intent // {}).applied == true and ((.resource_ids // []) | length) == 0)
+         | "LEDGER-SKIP \(.id): declared intent with no resource_ids; not matched to the ledger"' "$F"
 
   tmp_beside "$LEDGER"; NEW=$TMP
   jq --slurpfile f "$F" --arg rd "$RD" --arg now "$NOW" "$TOTALS"'
     def rng: {low, realistic, stretch};
     def current: ([.events[] | select(.type == "revised") | .range] | last) // (.promised | rng);
-    [$f[0].findings[] | select((.savings_range // null) != null and (.double_count_of // null) == null and ((.resource_ids // []) | length) > 0)] as $rows
+    def later($e): [$rd, ($e.events | last | .on)] | max;
+    # A declared intent in force (business context: standby, dr, ...) is not a saving.
+    # An open entry on the same key is rejected by business-context; an applied, verified
+    # or realised one is left alone (the worklist asks for a check).
+    [$f[0].findings[] | select((.intent // {}).applied == true and ((.resource_ids // []) | length) > 0)] as $declared
+    | reduce $declared[] as $r (.;
+        ($r.id + "|" + ($r.resource_ids | sort | join(","))) as $k
+        | ([.entries[].key] | index($k)) as $i
+        | if $i == null then .
+          else
+            .entries[$i] |= (
+              .last_seen_run = $rd
+              | if .status | IN("proposed", "accepted") then
+                  .events += [{on: later(.), run: $rd, type: "rejected", by: "business-context", live: null,
+                               note: "declared \($r.intent.reason // "intent") by \($r.intent.owner // "no owner recorded") until \($r.intent.review_by // "no end date")"}]
+                  | .status = "rejected"
+                else . end)
+          end)
+    | [$f[0].findings[] | select((.savings_range // null) != null and (.double_count_of // null) == null and ((.resource_ids // []) | length) > 0)] as $rows
     | reduce $rows[] as $r (.;
         ($r.id + "|" + ($r.resource_ids | sort | join(","))) as $k
         | ($r.savings_range | rng) as $range
@@ -146,6 +167,13 @@ cmd_sync() {
           else
             .entries[$i] |= (
               .last_seen_run = $rd
+              # Counted again after business-context rejected it (the declaration ended): it reopens.
+              # An owner'"'"'s own rejection stays.
+              | if .status == "rejected" and (.events | last | .type == "rejected" and .by == "business-context") then
+                  .events += [{on: later(.), run: $rd, type: "reopened", by: null, live: null,
+                               note: "counted again in run \($rd): the declared intent no longer applies"}]
+                  | .status = "proposed"
+                else . end
               | if current != $range then
                   .events += [{on: ([$rd, (.events | last | .on)] | max), run: $rd, type: "revised", by: null, live: null,
                                note: "range changed in run \($rd)", range: $range}]
@@ -156,8 +184,12 @@ cmd_sync() {
   commit_ledger "$NEW" "$LEDGER" "$F"
 
   tmp_beside "$RUN/ledger-worklist.json"; WL=$TMP
-  jq --arg rd "$RD" '{run: $rd, items: [.entries[]
-      | if .last_seen_run != $rd and (.status | IN("proposed","accepted","applied")) then {key, status, why: "not in this run: check live"}
+  jq --arg rd "$RD" --slurpfile f "$F" '
+    ([$f[0].findings[] | select((.intent // {}).applied == true and ((.resource_ids // []) | length) > 0)
+      | {key: (.id + "|" + (.resource_ids | sort | join(","))), value: true}] | from_entries) as $declared
+    | {run: $rd, items: [.entries[]
+      | if $declared[.key] and (.status | IN("applied","verified","realised")) then {key, status, why: "declared intent on an applied/verified item: check"}
+        elif .last_seen_run != $rd and (.status | IN("proposed","accepted","applied")) then {key, status, why: "not in this run: check live"}
         elif .status == "applied" then {key, status, why: "applied, not verified"}
         elif .last_seen_run == $rd and (.status | IN("verified","realised"))
              and $rd > ([.events[] | select(.type == "verified") | .on] | last // $rd)
@@ -191,6 +223,9 @@ cmd_sync() {
   R=$(jq -n --slurpfile o "$OLD" --slurpfile n "$LEDGER" '[$n[0].entries[].events[] | select(.type == "revised")] | length as $a
         | [$o[0].entries[].events[] | select(.type == "revised")] | $a - length')
   W=$(jq '.items | length' "$RUN/ledger-worklist.json")
+  jq -r --slurpfile o "$OLD" '([$o[0].entries[] | {key: .key, value: (.events | length)}] | from_entries) as $before
+    | .entries[] | .key as $k | .events[($before[$k] // 0):][] | select(.type == "rejected" or .type == "reopened")
+    | if .type == "rejected" then "LEDGER-INTENT \($k): rejected (\(.note))" else "LEDGER-REOPENED \($k): \(.note)" end' "$LEDGER"
   echo "LEDGER-SYNC: $N entries ($A new, $R revised), $W on the worklist"
 }
 
@@ -213,7 +248,7 @@ cmd_event() {
   case "$TYPE" in
     accepted|applied|verified|rejected|reverted|superseded|gone) ;;
     realised) refuse "record a realised figure with: ledger-update.sh realise <ledger> <key> <monthly_usd> <method> <from> <to>" ;;
-    proposed|revised) refuse "$TYPE events come from a run; use ledger-update.sh sync" ;;
+    proposed|revised|reopened) refuse "$TYPE events come from a run; use ledger-update.sh sync" ;;
     *) refuse "unknown event type '$TYPE'" ;;
   esac
   is_date "$ON" || refuse "--on '$ON' is not YYYY-MM-DD"

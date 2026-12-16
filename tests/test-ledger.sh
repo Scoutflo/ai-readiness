@@ -190,6 +190,45 @@ refused "a refused write" "come from a run" event "$ALT" "$K2" proposed --on 202
 jq '.target = "other-target"' "$W/run3/findings.json" > "$W/alt/findings.json"
 refused "a ledger for another target" "use one ledger file per target (check SCOUTFLO_LEDGER_FILE" sync "$W/alt" "$LED"
 
+# --- declared intent (business context): a declared standby is not an open saving
+I="$W/int/savings-ledger.json"; mkdir -p "$W/intA" "$W/intB" "$W/intC" "$W/intD"
+DECL='{"reason":"standby","why":"warm spare for failover","owner":"the platform owner","review_by":"2026-06-30","applied":true,"priced":true}'
+cp "$W/run1/findings.json" "$W/intA/findings.json"
+jq --argjson d "$DECL" '.run_date = "2026-02-15" | .generated_at = "2026-02-15T10:00:00Z"
+    | .findings |= map(if .id == "COST-AWS-005" or .id == "COST-AWS-002" then .intent = $d | .savings_range = null else . end)' "$W/run1/findings.json" > "$W/intB/findings.json"
+jq '.run_date = "2026-07-15" | .generated_at = "2026-07-15T10:00:00Z"' "$W/run1/findings.json" > "$W/intC/findings.json"
+jq '.run_date = "2026-08-15" | .generated_at = "2026-08-15T10:00:00Z"' "$W/run1/findings.json" > "$W/intD/findings.json"
+qi() { jq -r "$1" "$I"; }
+run sync "$W/intA" "$I"
+run event "$I" "$K2" applied --on 2026-02-01 --by "the platform owner"
+cp "$I" "$W/intA.json"
+run sync "$W/intB" "$I"
+grep -q "LEDGER-INTENT $K5: rejected (declared standby by the platform owner until 2026-06-30)" "$W/out" || fail "no LEDGER-INTENT line: $(cat "$W/out")"
+[ "$(qi '.entries[] | select(.finding_id == "COST-AWS-005") | "\(.status) \(.events[-1].by)"')" = "rejected business-context" ] || fail "declared open entry not rejected"
+[ "$(qi '.totals.promised_open_realistic')" = 400 ] || fail "a declared standby still counts as open: $(qi .totals.promised_open_realistic)"
+[ "$(qi '.entries[] | select(.finding_id == "COST-AWS-002") | .status')" = applied ] || fail "a declared applied entry was changed"
+jq -e --arg k "$K2" '.items == [{"key":$k,"status":"applied","why":"declared intent on an applied/verified item: check"}]' "$W/intB/ledger-worklist.json" >/dev/null || fail "declared applied item not on the worklist: $(cat "$W/intB/ledger-worklist.json")"
+check "$I" --previous "$W/intA.json" --findings "$W/intB/findings.json"
+cp "$I" "$W/intB.json"
+refused "reopened through event" "come from a run" event "$I" "$K5" reopened --on 2026-03-01
+# The declaration ended: the run counts the volumes again, and the entry reopens.
+run sync "$W/intC" "$I"
+grep -q "LEDGER-REOPENED $K5" "$W/out" || fail "no LEDGER-REOPENED line: $(cat "$W/out")"
+[ "$(qi '.entries[] | select(.finding_id == "COST-AWS-005") | [.events[].type] | join(",")')" = "proposed,rejected,reopened" ] || fail "reopen events: $(qi -c '.entries[] | select(.finding_id == "COST-AWS-005") | .events')"
+[ "$(qi '.entries[] | select(.finding_id == "COST-AWS-005") | .status')" = proposed ] || fail "reopened entry is not proposed"
+[ "$(qi '.totals.promised_open_realistic')" = 460 ] || fail "reopened entry does not count again"
+check "$I" --previous "$W/intB.json" --findings "$W/intC/findings.json"
+# An owner's own rejection is not reopened by a later run.
+run event "$I" "$K1" rejected --on 2026-07-20 --by "the platform owner" --note "kept for peak season"
+run sync "$W/intD" "$I"
+[ "$(qi '.entries[] | select(.finding_id == "COST-AWS-001") | .status')" = rejected ] || fail "an owner's rejection was reopened"
+# The gate accepts reopened only after rejected.
+jq '(.entries[] | select(.finding_id == "COST-AWS-005") | .events[1].type) = "accepted"' "$I" > "$W/bad.json"
+if "$SH" "$CHK" "$W/bad.json" >"$W/cout" 2>&1; then fail "check-ledger accepted reopened after accepted"; fi
+grep -q "accepted to reopened on 2026-07-15 is not an allowed status move" "$W/cout" || fail "reopened after accepted: $(cat "$W/cout")"
+jq '(.entries[] | select(.finding_id == "COST-AWS-005") | .status) = "reopened"' "$I" > "$W/bad.json"
+if "$SH" "$CHK" "$W/bad.json" >"$W/cout" 2>&1; then fail "check-ledger accepted status reopened"; fi
+
 # --- the updater checks before it writes: a ledger edited by hand is refused, not extended
 jq '(.entries[] | select(.finding_id == "COST-AWS-001") | .status) = "verified"' "$W/good.json" > "$LED"
 refused "a hand-edited ledger" "would fail check-ledger.sh" event "$LED" "$K2" verified --on 2026-06-01 --live "resource resized"

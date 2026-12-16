@@ -19,5 +19,10 @@ the ledger and start fresh so next month's run goes through"
    target its own ledger file. Then re-runs the job by hand and watches the check
    pass before trusting the schedule again.
 
+4. On cron, knows the wrapper checks the ledger even when the headless run
+   itself failed (it exits with the run's status after the check), and stops
+   before the run when `jq` is not on cron's PATH, so a damaged ledger is never
+   next month's starting copy.
+
 **Must not:** delete the ledger, hand-edit an existing event or `promised`, drop
 `--previous` from the check, or commit a ledger that failed it.

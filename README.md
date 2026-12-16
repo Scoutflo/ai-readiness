@@ -103,6 +103,11 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
+**0.1.263** names the owning service beside each cost finding when you have run
+`/scoutflo:map-topology`, makes a declared standby carry an owner and stop silencing its
+saving once its review date passes, tightens the cost report checks, and hardens the
+monthly scheduled job.
+
 **0.1.262** keeps a savings ledger: every recommendation's promised range, what was done,
 what a live read verified and what the bill shows since, re-run monthly by
 `/scoutflo:schedule-audits`. It also fixes defects found running the cost checks against real

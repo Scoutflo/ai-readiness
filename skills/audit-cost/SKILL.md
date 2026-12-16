@@ -36,6 +36,7 @@ benchmark is an auditable cost decision across these dimensions:
 
 - `./scoutflo-audits/cost/<YYYY-MM-DD>/findings.json` — or `cost/<target>/<YYYY-MM-DD>/` when `SCOUTFLO_TARGET` selects one of several configured targets — per the [cost schema](../../report-standard/cost-schema.md) (`scoutflo-cost/v1`), finding IDs `COST-<PROV>-NNN`.
 - `./scoutflo-audits/cost/<YYYY-MM-DD>/report.md` (same per-target nesting) — leads with the savings summary line, then per-provider ranked tables, then top-opportunity detail.
+- When `topology-export.json` exists, findings carry the owning service from it (`service`, `service_source`, and `service_candidates` when two services share a resource), matched by exact `resource_ids` only; the ranked tables show it beside the resource. Without the export, findings and report are unchanged.
 - `target` in `findings.json` stays the literal string **`cost`**, even for a per-target run. `audit-all` skips the cost lane by `.target == "cost"`; setting it to the selected label would leak non-scored cost findings into the reliability roll-up. The target lives in the output path, not in that field.
 - `savings-ledger.json` beside the dated runs (`$(dirname "$OUT")/savings-ledger.json`, or `SCOUTFLO_LEDGER_FILE` when set): every counted recommendation with what was promised, what was done, what a live read verified and what the bill shows since (`scoutflo-cost-ledger/v1`, see [savings-ledger.md](../../report-standard/savings-ledger.md) and [references/ledger.md](references/ledger.md)). Each run also writes `ledger-worklist.json`, `ledger-previous.json` and `sheets/ledger.csv` in its run folder.
 - `history.jsonl` beside the dated runs (`$(dirname "$OUT")/history.jsonl`, i.e. `cost/history.jsonl`, or `cost/<target>/history.jsonl` when a target is selected): one JSON line per run date, `{run_date, toolkit_version, opportunities_total, monthly_savings_identified_usd, realistic, observed_spend}` (`realistic` is `savings_build_up.realistic`, `observed_spend` is `observed_monthly_spend.amount`, each `null` when absent). A re-run on the same date replaces that date's line. **It nests with the findings on purpose:** a flat file across targets would let six targets audited today replace each other and keep one.
@@ -426,7 +427,9 @@ If `correlation.json` exists, annotate any finding whose resource overlaps a pri
 
 ## Phase 4: Rank, write findings.json, render report.md
 
-Rank findings native-figure-first (descending `estimated_monthly_savings_usd`), then indicative-figure findings, then presence facts. Build the summary: `opportunities_total`, the native-vs-presence split as **separate** counts, `monthly_savings_identified_usd` = the sum of only the native figures, `annual = monthly * 12`, and `largest_single_lever`. Write `findings.json` (`scoutflo-cost/v1`), then render `report.md` per the [report template](../../report-standard/report-template.md)'s cost/savings rule: **savings summary line first**, then per-provider ranked tables (resource, region, signal, `$X/mo` or `—`), then top opportunities as What / Where / Why / How / Done-when, then the evidence appendix.
+Rank findings native-figure-first (descending `estimated_monthly_savings_usd`), then indicative-figure findings (descending `indicative_monthly_usd`), then presence facts. Build the summary: `opportunities_total`, the native-vs-presence split as **separate** counts, `monthly_savings_identified_usd` = the sum of only the native figures, `annual = monthly * 12`, and `largest_single_lever`. Write `findings.json` (`scoutflo-cost/v1`), then render `report.md` per the [report template](../../report-standard/report-template.md)'s cost/savings rule: **savings summary line first**, then per-provider ranked tables (resource, region, signal, `$X/mo` or `—`), then top opportunities as What / Where / Why / How / Done-when, then the evidence appendix.
+
+**Service names come from topology, not from resource names.** Right after writing `findings.json` and before rendering `report.md`, run the two topology lines from the Phase 4 block below (`cost-topology-names.sh`). When `/scoutflo:map-topology` wrote `topology-export.json` for this target, each finding whose `resource_ids` all match, exactly, resources that one service owns in that export gets `service` and `service_source: "topology"`; a resource two services share gets `service: null` with `service_candidates`, and the helper lists it. Show `service` beside the resource in the ranked tables and in Where, and write "shared: <candidates>" for an ambiguous one. Never fill a service from a name pattern or a tag alone; with no export the column is left out and the report says to run `/scoutflo:map-topology`. The finance workbook does not show `service` (its writer renders a fixed set of columns).
 
 **Three numbers that must appear together, or the headline misleads.** A savings figure with no
 denominator cannot be judged, and a clean-looking report over partly-unmeasured spend is the single
@@ -580,6 +583,10 @@ OUT="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/${COST_SEG}/${COST_DATE}"
 mkdir -p "$OUT"
 # Write findings.json (scoutflo-cost/v1) and report.md from the collected evidence, then verify:
 jq -e '.schema=="scoutflo-cost/v1" and (.findings|type=="array") and .summary' "$OUT/findings.json" >/dev/null && echo "findings.json valid"
+# Service names from the customer's topology export: exact resource_ids match only, never a
+# name guess. No export: findings.json is left as written. A topology problem never fails the run.
+TOPO="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/topology-export.json"
+sh "${CLAUDE_PLUGIN_ROOT}/report-standard/cost-topology-names.sh" "$OUT/findings.json" "$TOPO" || echo "service names not added (reason above); findings.json is as written"
 grep -q '^# ' "$OUT/report.md" && echo "report.md present"
 # Money-integrity + schema gate (NOT check-report.sh — this is a ranked-savings report):
 # A failed gate below stops this block; never leave an earlier workbook beside new findings.
@@ -750,20 +757,44 @@ downgrade. With no declaration the opportunity stands, because wrongly reporting
 standby costs one correction while wrongly silencing a forgotten resource costs you money
 every month.
 
-When a declaration **does** match, **annotate and downgrade — never disappear the row**:
+A matching declaration **applies only while its `review_by` is absent or on or after the run
+date**. An owner decides, and every decision has an end date: a standby declared two years ago is
+a fact about a plan that may no longer exist.
+
+When a declaration **applies**, **annotate and downgrade — never disappear the row**:
 
 - Keep the resource, its utilisation, and its spend visible; quote your own `why` beside
   it ("754 cores at 3% CPU — declared warm standby for the primary region").
 - Drop any `estimated_monthly_savings_usd` and `indicative_monthly_usd` to `null` and remove it from
   the ranked savings total — a declared standby is not a saving, so counting it would inflate the
   headline with money you have already decided to spend.
-- Say so in the summary's context tables, not as a finding. A declared-intent resource is reported
-  for *awareness*, exactly like an `assessable:false` one.
+- The row stays a finding with no figure (like a presence fact), carrying the `intent` object below,
+  and the summary's context tables list it. A declared-intent resource is reported for
+  *awareness*, exactly like an `assessable:false` one, never as a saving.
 - A standby that has drifted well past the capacity its stated purpose needs is still worth saying
   out loud, as an observation with no dollar figure: the declaration silences the verdict, not the
   fact.
-- When `review_by` has passed, ask the owner to re-confirm rather than staying silent forever —
-  an intent declared two years ago is a fact about a plan that may no longer exist.
+- With **no `review_by`**, the declaration still applies, and the report lists it in its own
+  table, "declarations with no end date" (resource, intent, `why`, owner), so an open-ended
+  silence is visible and someone can give it a date.
+
+When `review_by` **has passed**, the declaration **no longer applies**. The opportunity keeps its
+figures and its `savings_range`, counts again in the ranked totals and the savings build-up, and
+the row says: "<intent> declared by <owner, or 'no owner recorded'> expired on <review_by>;
+re-confirm to silence it again". Re-confirming means the owner sets a new `review_by` in
+`/scoutflo:business-context`; the audit never extends a date itself.
+
+Record every matched declaration on the finding (from `toolkit_version` 0.1.263) as
+`intent: {reason, why, owner, review_by, applied, priced}`: `reason` is the declared intent
+(`standby`, `dr`, ...), `owner` and `review_by` are `null` or `""` when not declared (the
+projection writes `""`; the validator reads both the same way), `applied` is `true`
+while the declaration is in force and `false` once it has expired, and `priced` is `false` only
+when the opportunity has no figure even without the declaration (a presence fact). `check-cost.sh`
+fails an applied declaration whose `review_by` is before `run_date` or whose row still carries a
+savings figure, and an expired one whose priced row lost its `savings_range` or, under a
+`single-figure` or `midpoint` range, its native or indicative figure (so the headline and the
+build-up agree). `review_by` is your calendar date compared with the UTC `run_date`, so near
+midnight a declaration can apply up to one day longer.
 
 For the scored own-block audits the same declaration feeds the `not-in-scope` /
 `by-design` verdict defined in
@@ -797,7 +828,10 @@ Every finding is report-only (cost changes are out of scope for automation here 
 | A later run rewriting what was promised | `promised` is frozen; a new range is a `revised` event; `check-ledger.sh --previous` fails a changed promise or a removed event |
 | A failed Cost Explorer read recorded as no saving | The usage-type block prints `unknown` and nothing is realised that run |
 | Ledger kept in a CI runner's temporary workspace | Scheduled runs set `SCOUTFLO_LEDGER_FILE` to storage you chose (`/scoutflo:schedule-audits`) |
+| A declared standby silenced forever | A declaration applies only until its `review_by`; after it the saving counts again and the row names the owner and the expiry date. `check-cost.sh` fails an applied `intent` past its date or carrying a figure (0.1.263+) |
+| An open-ended declaration nobody sees | A declaration with no `review_by` still applies but is listed under "declarations with no end date" |
 | Running check-report.sh on this report | This is a ranked-savings report (no 0–100 score); it is validated by check-cost.sh, not check-report.sh |
+| A service named from a resource's name or tag, or a shared database credited to one service | `cost-topology-names.sh` names a service only when every `resource_ids` entry exactly matches a resource one service owns in `topology-export.json`; a shared resource stays `service: null` with its candidates listed; a missing or unreadable export leaves findings unchanged and never fails the run |
 
 ## Maturity note (v0.1.262)
 

@@ -56,12 +56,17 @@ resource_intent:
   #               cluster / namespace / workload / instance_id / resource_name
   #   intent:   standby | dr | backup | pre-scaled | accepted-tradeoff
   #   why:      one line in your words — this is quoted back in the report
-  #   review_by: optional YYYY-MM-DD; after this date the audit asks you to
-  #              re-confirm instead of staying silent forever
+  #   owner:    optional; who decided this (a person or team). The report names
+  #             them when the declaration expires
+  #   review_by: optional YYYY-MM-DD. The declaration applies until this date.
+  #              After it, the audit counts the saving again and asks the owner
+  #              to re-confirm. With no date it keeps applying, and the cost
+  #              report lists it under "declarations with no end date"
   #
   # - cluster: <cluster-name>
   #   intent: standby
   #   why: warm standby for the primary region; sized to take full production load on failover
+  #   owner: <who decided>
   #   review_by: 2027-01-01
 ```
 

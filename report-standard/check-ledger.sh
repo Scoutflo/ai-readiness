@@ -45,13 +45,17 @@ ERRS=$(jq -r --slurpfile prev "${P:-$NULLF}" --slurpfile fnd "${FN:-$NULLF}" '
   def near($a; $b): ($a | num) and (($a - $b) | fabs) <= 0.01;
   def r2: (. * 100 | round) / 100;
   def statuses: ["proposed","accepted","applied","verified","realised","rejected","reverted","superseded","gone"];
-  # Status moves only forward; reverted may be re-applied. Rejected, superseded and gone end an entry.
+  # Status moves only forward; reverted may be re-applied. Superseded and gone end an entry; rejected
+  # reopens (as proposed) only through sync, when a run counts it again after a declared intent ended.
   def moves: {proposed: ["accepted","applied","verified","rejected","superseded","gone"],
               accepted: ["applied","verified","rejected","superseded","gone"],
               applied: ["verified","rejected","superseded","gone"],
               verified: ["realised","superseded","gone","reverted"],
               realised: ["realised","reverted"], reverted: ["applied"],
-              rejected: [], superseded: [], gone: []};
+              rejected: ["reopened"], superseded: [], gone: []}
+    | .reopened = .proposed;
+  # The status a status event leaves: its type, except reopened, which reopens as proposed.
+  def st: if . == "reopened" then "proposed" else . end;
   def conf: {"resource-line": "measured", "usage-type": "attributed", "rate-times-hours": "estimated"};
   . as $l
   | ([.entries[]?.key] ) as $keys
@@ -79,7 +83,7 @@ ERRS=$(jq -r --slurpfile prev "${P:-$NULLF}" --slurpfile fnd "${FN:-$NULLF}" '
           (if (.events[0].type // "") != "proposed" or .events[0].on != .proposed_on then "\($w): the first event is proposed, on proposed_on" else empty end),
           ( .events[]? | "\($w) event \(.type // "?") on \(.on // "?")" as $v
             | (if ((.on | day) and (.run | day)) | not then "\($v): on and run are YYYY-MM-DD" else empty end),
-              (if (.type | IN(statuses[], "revised")) | not then "\($v): unknown event type" else empty end),
+              (if (.type | IN(statuses[], "revised", "reopened")) | not then "\($v): unknown event type" else empty end),
               (if ((.by | textnull) and (.live | textnull) and (.note | textnull)) | not then "\($v): by, live and note are text or null" else empty end),
               (if .type == "verified" and ((.live | text) | not) then "\($v): a verified event says what the live read showed (live)" else empty end),
               (if .type == "reverted" and ((.live | text) | not) then "\($v): a reverted event says what the live read showed (live)" else empty end),
@@ -88,7 +92,7 @@ ERRS=$(jq -r --slurpfile prev "${P:-$NULLF}" --slurpfile fnd "${FN:-$NULLF}" '
               (if .type == "superseded" and ((.successor | IN($keys[])) | not) then "\($v): a superseded event names an existing successor key" else empty end),
               (if .type != "superseded" and has("successor") then "\($v): only a superseded event names a successor" else empty end) ),
           (if ([.events[]?.on] | . != sort) then "\($w): events must be in date order (on never goes back)" else empty end),
-          (if ($se | length) > 0 and .status != ($se | last | .type) then "\($w): status \(.status) is not the last status event (\($se | last | .type))" else empty end),
+          (if ($se | length) > 0 and .status != ($se | last | .type | st) then "\($w): status \(.status) is not the last status event (\($se | last | .type))" else empty end),
           ( range(1; $se | length) as $i | select(($se[$i].type | IN(moves[$se[$i - 1].type // "gone"][]?)) | not)
             | "\($w): \($se[$i - 1].type) to \($se[$i].type) on \($se[$i].on) is not an allowed status move" ),
           # No live read, no realised saving: each realised event follows a verified (or an earlier realised) one.

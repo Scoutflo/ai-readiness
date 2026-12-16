@@ -52,6 +52,10 @@ jobs:
           mkdir -p "$HOME/.scoutflo"
           printf '%s\n' "$SCOUTFLO_TOOLKIT_YAML" > "$HOME/.scoutflo/toolkit.yaml"
 
+      # GitHub evicts a cache entry not accessed for 7 days. A weekly run keeps the
+      # chain alive only just; a slower cadence (or one skipped run) starts with no
+      # history and the deltas read "first run". For history you must keep, commit
+      # scoutflo-audits/ to a private repository instead (see schedule-audits).
       - name: Restore previous reports so deltas compute
         uses: actions/cache@v4
         with:

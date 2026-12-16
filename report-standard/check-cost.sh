@@ -147,6 +147,51 @@ if [ "${ledger:-false}" = true ]; then
       else empty end' "$F" 2>/dev/null)" || over="(savings-vs-spend could not be evaluated)"
   [ -z "$over" ] || fail "savings larger than the billed monthly spend of the audited scope (double counting or a scope mismatch): $(echo "$over" | tr '\n' ' ')"
 fi
+# 1e. DECLARED INTENT EXPIRES (0.1.263+). A resource_intent declaration (a warm
+#     standby, a DR replica) removes a saving only while its review_by is absent or
+#     on or after run_date. Once it has passed, the declaration no longer applies
+#     and the saving counts again. A finding records the match as
+#     intent: {reason, why, owner, review_by, applied, priced}. Older files are
+#     not judged.
+if [ "$version_ok" = true ]; then
+  intent_gate=$(jq -r '.toolkit_version | split("-")[0] | split("+")[0] | split(".") | map(tonumber) | . >= [0,1,263]' "$F")
+  if [ "$intent_gate" = true ]; then
+    badintent="$(jq -r '
+      def day: type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$");
+      # The business-context projection writes "" for an undeclared owner or
+      # review_by; "" means exactly what null means here.
+      def unset: . == null or . == "";
+      .run_date as $run
+      | .findings[] | select(has("intent") and .intent != null) | . as $x | .intent as $i
+      | if ($i | type) != "object" then "\($x.id): intent must be an object"
+        elif ($i.reason | type == "string" and test("\\S")) | not then "\($x.id): intent.reason must name the declared intent"
+        elif ($i.applied | type) != "boolean" then "\($x.id): intent.applied must be true or false"
+        elif ($i.review_by | unset | not) and ($i.review_by | day | not) then "\($x.id): intent.review_by must be null, \"\" or YYYY-MM-DD"
+        elif ($i.owner | unset | not) and (($i.owner | type == "string" and test("\\S")) | not) then "\($x.id): intent.owner must be null, \"\" or a name"
+        elif ($i | has("priced")) and (($i.priced | type) != "boolean") then "\($x.id): intent.priced must be true or false"
+        else
+          (if ($i.review_by | unset) then null else $i.review_by end) as $rb
+          | if $i.applied then
+              if $rb != null and $rb < $run then
+                "\($x.id): intent applied after its review_by \($rb) (run_date \($run)); an expired declaration no longer applies"
+              elif ($x.estimated_monthly_savings_usd // null) != null or ($x.indicative_monthly_usd // null) != null or ($x.savings_range // null) != null then
+                "\($x.id): intent applied but the row still carries a savings figure"
+              else empty end
+            else
+              if $rb == null or $rb >= $run then
+                "\($x.id): intent not applied but not expired (review_by \($rb // "none")); only an expired declaration stops applying"
+              elif $i.priced == false then empty
+              elif ($x.savings_range // null) == null then
+                "\($x.id): declaration expired on \($rb) but the row lost its savings_range; the saving counts again"
+              elif ($x.savings_range.rule // "") | IN("single-figure","midpoint") | not then empty
+              elif ($x.estimated_monthly_savings_usd // null) == null and ($x.indicative_monthly_usd // null) == null then
+                "\($x.id): declaration expired on \($rb) but the row has a savings_range and no native or indicative figure; the headline and the build-up must agree"
+              else empty end
+            end
+        end' "$F" 2>/dev/null)" || badintent="(intent could not be evaluated)"
+    [ -z "$badintent" ] || fail "declared intent (0.1.263+): $(echo "$badintent" | tr '\n' ' ')"
+  fi
+fi
 
 FM=$(jq -r '
   def text: type == "string" and test("\\S");
@@ -242,11 +287,22 @@ FM=$(jq -r '
 # 2. THE ONE HARD RULE — money integrity.
 # 2a. monthly_savings_identified_usd must equal the sum of exactly the non-null
 #     estimated_monthly_savings_usd values (never a presence fact, never invented).
+#     Both totals must be present and numeric: a missing total read as 0 would let
+#     a report with no headline pass whenever nothing was priced.
+for k in monthly_savings_identified_usd annual_savings_identified_usd; do
+  jq -e --arg k "$k" '.summary | type == "object" and has($k) and (.[$k] | type == "number" and isfinite)' "$F" >/dev/null 2>&1 \
+    || fail "summary.$k must be present and a number (use 0 when nothing is priced)"
+done
+#     Compared numerically to the cent, never as strings: 0.1 + 0.2 sums to
+#     0.30000000000000004 in jq, which a correct "0.3" must still match.
 declared_m="$(jq -r '.summary.monthly_savings_identified_usd // 0' "$F")"
 actual_m="$(jq -r '[.findings[].estimated_monthly_savings_usd | select(. != null)] | add // 0' "$F")"
-if [ "$declared_m" != "$actual_m" ]; then
-  fail "summary.monthly_savings_identified_usd=$declared_m != sum of native per-finding figures=$actual_m (the total must sum ONLY provider-native figures, nothing recomputed or invented)"
-fi
+jq -e '
+  ([.findings[].estimated_monthly_savings_usd | select(. != null)] | add // 0) as $m
+  | (.summary.monthly_savings_identified_usd | type == "number")
+    and (((.summary.monthly_savings_identified_usd - $m) | fabs) < 0.01)
+' "$F" >/dev/null 2>&1 \
+  || fail "summary.monthly_savings_identified_usd=$declared_m != sum of native per-finding figures=$actual_m (the total must sum ONLY provider-native figures, nothing recomputed or invented)"
 # 2b. annual = monthly * 12, compared to the cent. Exact string equality would
 #     falsely reject correct reports whose fractional-dollar sums land on IEEE-754
 #     representation noise (e.g. 19.99 * 12 -> 239.88000000000002 != "239.88").
@@ -320,8 +376,29 @@ if [ "$n_native" = "0" ]; then
   [ "${nx:-0}" -gt 0 ] || fail "no finding carries a provider-native dollar figure, yet providers_excluded is empty: a \$0 cost report with no stated reason is indistinguishable from a blocked run. Record why each configured provider produced no figure (missing scope, API disabled, cost_checks:false, or 'returned no COST recommendations with full scope confirmed')."
 fi
 
-# 3. Ranking: native-figure findings must be sorted by descending savings, and
-#    must all appear before presence-fact findings (the report leads with money).
+# 3. Ranking (SKILL.md Phase 4, cost-schema.md `findings`): native-figure findings
+#    first by descending estimated_monthly_savings_usd, then indicative-figure
+#    findings by descending indicative_monthly_usd, then presence facts. Every
+#    version must lead with the native block. The full order (descending within
+#    each block, indicative before presence) is enforced from 0.1.263: earlier
+#    checkers only enforced native-first, so older reports may differ.
+#    Equal figures may appear in any order.
+rank_strict=false
+if [ "$version_ok" = true ]; then
+  rank_strict=$(jq -r '.toolkit_version | split("-")[0] | split("+")[0] | split(".") | map(tonumber) | . >= [0,1,263]' "$F")
+fi
+if [ "$rank_strict" = true ]; then
+  misorder="$(jq -r '
+    def cls: if .estimated_monthly_savings_usd != null then 0
+             elif (.indicative_monthly_usd // null) != null then 1 else 2 end;
+    def fig: if cls == 0 then .estimated_monthly_savings_usd
+             elif cls == 1 then .indicative_monthly_usd else 0 end;
+    [.findings[] | {id: (.id // "?"), c: cls, k: fig}] as $xs
+    | range(1; $xs | length) as $i | $xs[$i - 1] as $a | $xs[$i] as $b
+    | select($b.c < $a.c or ($b.c == $a.c and $b.c < 2 and $b.k > $a.k + 0.000001))
+    | "\($a.id) before \($b.id)"' "$F" 2>/dev/null)" || misorder="(ranking could not be evaluated)"
+  [ -z "$misorder" ] || fail "findings are not ranked native figures (descending), then indicative figures (descending), then presence facts (0.1.263+): $(echo "$misorder" | tr '\n' ' ')"
+fi
 order_ok="$(jq -r '
   ([.findings[].estimated_monthly_savings_usd]) as $s
   | ($s | map(. != null)) as $isnum

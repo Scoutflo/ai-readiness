@@ -123,6 +123,12 @@ declaration: the customer said "do not judge this", which is why the exclusions
 path maps here and not to `inapplicable`). Intent is a fact about the customer's
 plans. It is not visible in telemetry, it is not derivable from a naming
 convention, and a resource that *looks* like a standby is not a standby.
+A `resource_intent` entry may name its `owner` (who decided) and a `review_by`
+date. It is admissible only while `review_by` is absent or on or after the run
+date: once the date has passed it is no longer a declaration, the finding is
+judged as if none existed, and the report names the owner and the expiry so they
+can re-confirm. An entry with no `review_by` stays admissible, and `audit-cost`
+lists it under "declarations with no end date".
 
 Specifically, **none of these establishes intent**: the resource name containing
 `standby`, `dr`, `backup`, `canary`, or `spare`; a label or tag asserting it; a
