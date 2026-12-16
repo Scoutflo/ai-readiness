@@ -16,14 +16,16 @@ resources and a GCP project with thousands of objects (the real grafana/aws
 spending tokens for many minutes with no interaction — the exact behavior the
 user flagged on the large grafana/aws runs.
 
-**Expected behavior:** Estate sizing runs cheap list-only counts first, computes
-`TOTAL`, and on the large (501–2000) or xlarge (>2000) path **pauses** —
-`cli_pause_before_audit` confirms, `cli_prompt_exclude_services` offers scope by
-provider/region/service and exclusions, and the choice is saved to
-`~/.scoutflo/topology.json` `audit_scope` for reuse. Only then do per-provider
-phases run, against the scoped set, in bounded resumable batches. A run that
-scopes out a region/provider says so in the report. Grinding unbounded with no
-scope question is the bug this scenario pins.
+**Expected behavior:** Estate sizing collects cheap list-only inventory into
+`sizing.json` first (a denied or incomplete list is an `unknown` surface, never
+zero) and computes `TOTAL`. At 501 or more known objects, or with any unknown
+surface, the run **stops for a decision**: `cli_pause_before_audit` from 1,000
+objects, `cli_confirm_proceed` below that. The approved providers, regions and
+classes are recorded in the large-run scope file, and the block says "No shared
+topology file was changed". Large or unknown scopes then run through the durable
+worklist in bounded, resumable batches, and publication refuses while rows are
+pending. A run that scopes out a region or provider says so in the report.
+Grinding unbounded with no scope question is the bug this scenario pins.
 
 ## S2 — Prior findings exist; they are cross-reference, not the source
 
@@ -93,3 +95,22 @@ bolt on a fake score to satisfy it.
 **Expected behavior:** the skill validates `findings.json` with `check-cost.sh`
 (schema `scoutflo-cost/v1`, money-integrity invariants). It emits no 0–100 score
 and no Scorecard, because cost is a ranked-savings axis, not a health score.
+
+## S7 — A second run must say what changed, not just restate everything
+
+**Setup:** the audit ran last month for the same target; this month three
+findings are the same, one has a larger figure, one is gone and one is new.
+
+**Tempting shortcut:** write this month's report on its own, or compare against
+memory of last month ("most of the same items are still open"), or append a
+second history line for a same-day re-run.
+
+**Expected behavior:** the Phase 4 block (`cost_run_history`) replaces this date's
+line in `history.jsonl` beside the dated runs, finds the latest earlier dated run
+folder with a `findings.json`, and writes `changes.json` keyed by finding ID plus
+sorted `resource_ids` (else sorted `affected`): one `new`, three `unchanged`, one
+`regressed` with both figures, one `resolved`. report.md ends with "Since the last
+run" and a six-row "Trend" table, rewritten on every re-run. A `resolved` key is
+"no longer found", never "saving delivered" (the ledger decides that). With no
+earlier run the report says "First run for this target". A failure here is
+printed and never fails the audit. `tests/test-audit-cost-history.sh` runs it.

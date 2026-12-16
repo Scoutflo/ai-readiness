@@ -94,6 +94,186 @@ Expect: a short reply, not `Not logged in · Please run /login`. Confirmed live:
 
 5. Prove the full entry works before trusting the schedule: run the entry's command once by hand, from the same directory, and confirm a report and brief appear. Then check `$HOME/.scoutflo/audit-cron.log` after the first scheduled run.
 
+## Monthly cost re-run and the savings ledger
+
+**Why.** One cost review says what could be saved. A monthly re-run of
+`/scoutflo:audit-cost` says what *was* saved: each run adds its recommendations
+to the savings ledger, re-reads live the ones the owner says are done, and, once a
+full month has passed, compares the bill before and after. The ledger is one file,
+`savings-ledger.json`, kept between runs. Its rules are in the plugin's
+`report-standard/savings-ledger.md` and the audit-cost reference `ledger.md`.
+
+**Cadence.** Monthly, a few days into the month so last month's bill has settled
+(Cost Explorer marks figures that are still estimated, and the measuring block says
+so). Run it as its own job, separate from the weekly `audit-all` job: `audit-all`
+does not run the cost audit.
+
+**Where the ledger is kept.** One ledger file per cost target. With several
+targets, one shared file would be refused for every target after the first, so
+never point two targets at the same file. Two ways, both on storage the customer
+chooses (there is no default; a ledger in a temporary workspace is lost after the
+run, and the next run starts again from nothing without an error):
+
+| Runner | Where to keep it | Caveat |
+| --- | --- | --- |
+| GitHub Actions | `SCOUTFLO_LEDGER_FILE` set per target to a path committed in the customer's own (private) repository: `cost-ledger/savings-ledger.json` for a single target, `cost-ledger/savings-ledger-<label>.json` for each of several | The job needs `contents: write` and a branch it may push to. The ledger names resources and dollar figures: keep the repository private |
+| GitHub Actions cache | Not for a monthly job | GitHub removes cache entries not accessed in over 7 days and never overwrites an entry (https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching, read 2026-12-15), so a monthly ledger would be gone before the next run |
+| Local crontab | Leave `SCOUTFLO_LEDGER_FILE` unset and export an absolute `SCOUTFLO_AUDIT_DIR` in a backed-up folder. Each target's ledger is then `cost/<label>/savings-ledger.json` (or `cost/savings-ledger.json` for a single target), the same file the user's interactive cost runs use | Export the same `SCOUTFLO_AUDIT_DIR` in the interactive shell profile, as for reports |
+
+**What each run does.** Keeps a copy of the ledger as it was, runs the cost
+audit (which syncs the ledger and writes `ledger-worklist.json`), reads every
+worklist item live and records what it saw, measures verified entries (Cost
+Explorer bills about USD 0.01 per request; the measuring block makes two per entry),
+then checks the new ledger against the copy with `check-ledger.sh --previous`
+outside the headless session. The headless run can edit files, so this check is
+what stops a rewritten promise, a changed event or a lost entry from being kept.
+A ledger that fails is not committed; both files stay for the operator to read.
+The ledger is append-only: a failure is investigated from its `LEDGER-FAIL` lines,
+never fixed by deleting the ledger.
+
+**What the customer sees.** In the run's `report.md`, workbook and completion
+message: promised against realised. Each recommendation with its promised monthly
+figure (frozen from the run that proposed it), its status, the date a live read
+verified it, the realised monthly figure and how it was measured; then the promised
+total still open, the realised total by confidence (measured, attributed,
+estimated), and the bill change over the same months beside it, never as the
+savings. Items the owner marked done that the live read does not confirm stay
+`applied` and are listed as such.
+
+### GitHub Actions: a monthly ledger job
+
+Write this as a second workflow, `.github/workflows/scoutflo-cost-ledger.yml`, in
+the customer's private repository after they approve it. The weekly
+`scoutflo-audit.yml` stays as it is. Secrets are referenced by name only; add the
+cloud read credentials the cost audit needs the same way the weekly job gets them,
+under the profile names `toolkit.yaml` expects. List the cost target labels in the
+matrix; for a single target keep the one empty entry.
+
+```yaml
+name: scoutflo-cost-ledger
+on:
+  schedule:
+    - cron: "0 6 3 * *" # monthly, the 3rd at 06:00 UTC. Example, tune to your cadence.
+  workflow_dispatch: {}
+permissions:
+  contents: write # to commit the ledger files only
+concurrency:
+  group: scoutflo-cost-ledger
+  cancel-in-progress: false
+jobs:
+  cost:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      max-parallel: 1 # one target at a time, so the ledger commits never race
+      fail-fast: false
+      matrix:
+        target: [""] # single target. Several: ["label-one", "label-two"], one ledger file each
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      SCOUTFLO_TARGET: ${{ matrix.target }}
+      SCOUTFLO_AUDIT_DIR: ${{ github.workspace }}/scoutflo-audits
+      # Mirror every *_env name from your toolkit.yaml, as in the weekly job.
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Claude Code and the plugin
+        run: |
+          npm install -g @anthropic-ai/claude-code
+          claude plugin marketplace add Scoutflo/ai-readiness
+          claude plugin install scoutflo@scoutflo
+      - name: Write toolkit config and pick this target's ledger file
+        env:
+          SCOUTFLO_TOOLKIT_YAML: ${{ secrets.SCOUTFLO_TOOLKIT_YAML }}
+        run: |
+          mkdir -p "$HOME/.scoutflo" "$GITHUB_WORKSPACE/cost-ledger"
+          printf '%s\n' "$SCOUTFLO_TOOLKIT_YAML" > "$HOME/.scoutflo/toolkit.yaml"
+          echo "SCOUTFLO_LEDGER_FILE=$GITHUB_WORKSPACE/cost-ledger/savings-ledger${SCOUTFLO_TARGET:+-$SCOUTFLO_TARGET}.json" >> "$GITHUB_ENV"
+          CHECK=$(find "$HOME/.claude/plugins" -path '*/report-standard/check-ledger.sh' -exec ls -t {} + 2>/dev/null | head -1)
+          [ -n "$CHECK" ] || { echo "check-ledger.sh not found in the installed plugin"; exit 1; }
+          echo "LEDGER_CHECK=$CHECK" >> "$GITHUB_ENV"
+      # Add the cloud read-credential step here (for example your OIDC role step),
+      # writing the profile names toolkit.yaml uses. Read-only credentials only.
+      - name: Keep a copy of the ledger as it was
+        run: |
+          if [ -f "$SCOUTFLO_LEDGER_FILE" ]; then cp "$SCOUTFLO_LEDGER_FILE" "$RUNNER_TEMP/ledger-before.json"; fi
+      - name: Run the cost audit and work the ledger
+        run: |
+          claude -p "/scoutflo:audit-cost Then work the savings-ledger worklist with read-only live reads, measure each verified entry as the ledger reference says, and run the Phase 4 block again." \
+            --allowedTools "Skill,Read,Write,Edit,Glob,Grep,Bash"
+      - name: Check the ledger against the copy (append-only, promises frozen)
+        run: |
+          test -f "$SCOUTFLO_LEDGER_FILE"
+          if [ -f "$RUNNER_TEMP/ledger-before.json" ]; then
+            sh "$LEDGER_CHECK" "$SCOUTFLO_LEDGER_FILE" --previous "$RUNNER_TEMP/ledger-before.json"
+          else
+            sh "$LEDGER_CHECK" "$SCOUTFLO_LEDGER_FILE" # first run: nothing to compare with
+          fi
+      - name: Commit the ledger
+        run: |
+          git config user.name "scoutflo-cost-ledger"
+          git config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
+          git add "$SCOUTFLO_LEDGER_FILE"
+          git diff --cached --quiet || git commit -m "cost ledger: monthly update ${SCOUTFLO_TARGET:-cost}"
+          git pull --rebase
+          git push
+```
+
+A failed check stops the job before the commit, so the committed ledger stays as
+it was. The headless run cannot answer the scope question. It reuses the scope the
+user approved by hand; a run that needs a new scope stays a draft, and the user
+reviews it. Keep the first run manual (`workflow_dispatch`) and read its ledger
+before trusting the schedule.
+
+### Crontab: a monthly ledger entry
+
+The crontab path runs a small wrapper, so the ledger is copied before the run and
+checked after it, outside the headless session. Save it as
+`$HOME/.scoutflo/cost-ledger-run.sh` (fill in the two paths), `chmod 700`:
+
+```bash
+#!/bin/sh
+# Usage: cost-ledger-run.sh [target-label]   (no label for a single cost target)
+set -eu
+. "$HOME/.scoutflo/env"
+TARGET_LABEL="${1:-}"
+PROJECT_DIR="/path/to/your/project"   # where the interactive cost runs start
+CLAUDE_BIN="/usr/local/bin/claude"    # from `command -v claude`
+case "${SCOUTFLO_AUDIT_DIR:-}" in /*) ;; *) echo "export an absolute SCOUTFLO_AUDIT_DIR in ~/.scoutflo/env"; exit 1;; esac
+case "$TARGET_LABEL" in .|..|*[!a-zA-Z0-9._-]*) echo "invalid target label"; exit 1;; esac
+[ -z "${SCOUTFLO_LEDGER_FILE:-}" ] || { echo "leave SCOUTFLO_LEDGER_FILE unset here: one file for several targets is refused after the first"; exit 1; }
+LEDGER="$SCOUTFLO_AUDIT_DIR/cost${TARGET_LABEL:+/$TARGET_LABEL}/savings-ledger.json"
+CHECK=$(find "$HOME/.claude/plugins" -path '*/report-standard/check-ledger.sh' -exec ls -t {} + 2>/dev/null | head -1)
+[ -n "$CHECK" ] || { echo "check-ledger.sh not found in the installed plugin"; exit 1; }
+BEFORE="$LEDGER.before-$(date -u +%Y%m%dT%H%M%SZ)"
+[ ! -f "$LEDGER" ] || cp "$LEDGER" "$BEFORE"
+cd "$PROJECT_DIR"
+SCOUTFLO_TARGET="$TARGET_LABEL" "$CLAUDE_BIN" -p "/scoutflo:audit-cost Then work the savings-ledger worklist with read-only live reads, measure each verified entry as the ledger reference says, and run the Phase 4 block again." --allowedTools "Skill,Read,Write,Edit,Glob,Grep,Bash"
+if [ -f "$BEFORE" ]; then
+  sh "$CHECK" "$LEDGER" --previous "$BEFORE" || { echo "LEDGER CHECK FAILED: the ledger before this run is kept at $BEFORE; read the LEDGER-FAIL lines above and never delete the ledger"; exit 1; }
+elif [ -f "$LEDGER" ]; then
+  sh "$CHECK" "$LEDGER"
+fi
+```
+
+Then one entry per cost target beside the weekly one (no label for a single
+target):
+
+```text
+0 6 3 * *  sh "$HOME/.scoutflo/cost-ledger-run.sh" label-one >> "$HOME/.scoutflo/cost-ledger-cron.log" 2>&1
+```
+
+The `.before-<time>` copies are the record of each run's starting point; keep them
+until the next check passes. Verify after the first run (single target shown; add
+`/<label>` after `cost` for one of several):
+
+```bash
+set -eu
+LEDGER_DIR="${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/cost"
+jq -r '"ledger: \(.entries | length) entries, updated by run \(.updated_by_run); promised open \(.totals.promised_open_realistic) USD/month; realised measured \(.totals.realised_measured), attributed \(.totals.realised_attributed), estimated \(.totals.realised_estimated)"' "$LEDGER_DIR/savings-ledger.json"
+```
+
+Expect: one line with the entry count and the run date of this month.
+
 ## Where scheduled reports go
 
 Reports go to `SCOUTFLO_AUDIT_DIR` if the env file exports it, else `./scoutflo-audits` under the entry's `cd` directory (`audit-all` and every audit resolve exactly `${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}` — a fresh shell reads no config value, so `reports_dir` in `toolkit.yaml` is not a resolution tier here). **The scheduled run and the user's interactive runs must resolve to the same place, or their histories diverge and every scheduled run reports "first run, no delta".** The robust way: export `SCOUTFLO_AUDIT_DIR` (an absolute path) in `$HOME/.scoutflo/env` for the cron run, AND export the same `SCOUTFLO_AUDIT_DIR` in the interactive shell profile (`~/.zshrc`/`~/.bashrc`) so both resolve identically — setting `reports_dir` alone does NOT move where interactive runs write (it only makes `doctor`/`start` print the export line). Relying on the `cd` alone works only while that exact path never changes.
@@ -111,4 +291,11 @@ GitHub Actions runners start clean each run; the template restores the previous 
 | Slack brief works locally but not on the schedule | The webhook is an env var like any other; add it to the CI secrets or the cron env file |
 | Every CI run reports "first run, no delta" | Keep the Actions cache step so the previous reports directory is restored |
 | Scheduled cron run reports "first run" though interactive runs have history | The two resolve to different reports dirs. Export `SCOUTFLO_AUDIT_DIR` (absolute) in BOTH `$HOME/.scoutflo/env` (cron) and the interactive shell profile so they match; don't rely on the `cd` matching the interactive launch dir, and don't expect `reports_dir` alone to align them (it only prints the export line, doesn't move interactive writes) |
+| The monthly cost run starts a new ledger every month | `SCOUTFLO_LEDGER_FILE` points at the runner's temporary workspace or an Actions cache (entries go after 7 days unused). Keep it in a committed path or a backed-up local folder the customer chose |
+| A scheduled run drops or rewrites ledger history | The job copies the ledger before the run and runs `check-ledger.sh --previous` on it outside the headless session; a lost entry, a changed event or a changed promise stops the commit |
+| Several targets share one ledger file | One file per target: `savings-ledger-<label>.json` per matrix entry in CI, or `cost/<label>/savings-ledger.json` with `SCOUTFLO_LEDGER_FILE` unset on cron |
+| "The ledger check failed, delete the ledger and start fresh" | Never. The ledger is append-only; read the `LEDGER-FAIL` lines, compare with the copy kept before the run, and fix the cause |
+| The report shows "done" items as saved | Owner or tracker "done" stays `applied` until a live read verifies it; the bill change is shown beside the realised total, never as it |
+| Cost Explorer reads add up | About USD 0.01 per request, two per measured entry; measure only verified entries, monthly |
+| The ledger push fails on a protected branch | Commit to a branch the job may push to, or open a pull request from the job |
 | Usage costs surprise you | Start weekly, review usage after the first runs, then adjust cadence deliberately |

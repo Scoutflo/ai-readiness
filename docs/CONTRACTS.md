@@ -987,10 +987,27 @@ PR; the live smoke against a real estate is a hard merge gate (`AGENTS.md`).
   and legacy CUR exports and EKS split cost data read-only; an export, when current, is the
   preferred source through a customer-run query imported into `sheets/` (the audit never
   runs Athena or reads export objects), with Cost Explorer as the fallback.
-- **Savings ledger (design only, v0.1.261):** `report-standard/savings-ledger.md` fixes the
-  `scoutflo-cost-ledger/v1` shape. It reuses the field-method fields 0.1.257+ runs write and
-  proposes one new optional finding field, `resource_ids[]`, as its stable key; no skill
-  writes the ledger yet and no gate validates it.
+- **Savings ledger (v0.1.262):** `report-standard/ledger-update.sh` (`sync`, `event`,
+  `realise`; POSIX sh + jq, atomic writes, each write checked before it lands) keeps
+  `savings-ledger.json` (`scoutflo-cost-ledger/v1`) beside the dated runs or at
+  `SCOUTFLO_LEDGER_FILE`, keyed `finding_id|sorted resource_ids`, and writes
+  `ledger-worklist.json` and `sheets/ledger.csv` per run. audit-cost Phase 4 runs the sync;
+  schedule-audits' monthly cost job keeps the ledger where the customer chooses;
+  `skills/audit-cost/references/ledger.md` measures verified items from an imported
+  per-resource export or a billed Cost Explorer usage-type delta. Findings carry
+  `resource_ids[]` (optional before 0.1.262, required on counted rows from 0.1.262).
+  **Guards:** `report-standard/check-ledger.sh` (status = last status event, realised only
+  after verified, method gives confidence, totals computed, `--previous` append-only and
+  frozen promised, `--findings` every counted row present), `tests/test-ledger.sh`,
+  `tests/test-ledger-ce-delta.sh`, check-cost Test 37 (resource_ids) and Test 38 (no saving
+  above the billed spend).
+- **Run history (v0.1.262):** `history.jsonl` (`$(dirname "$OUT")/history.jsonl`, per
+  target) has one line per run date, `{run_date, toolkit_version, opportunities_total,
+  monthly_savings_identified_usd, realistic, observed_spend}`; a same-date line is replaced.
+  `changes.json` (`scoutflo-cost-changes/v1`, run folder) compares with the latest earlier
+  dated run: key is id plus sorted `resource_ids`, else sorted `affected`; classes new /
+  unchanged / regressed / resolved, `first_run: true` when none. **Guard:**
+  `tests/test-audit-cost-history.sh`.
 - **SSOT:** [report-standard/cost-schema.md](../report-standard/cost-schema.md);
   each provider's deep lane in `skills/audit-cost/references/<provider>-cost.md`.
 - **Guards:** `report-standard/check-cost.sh` (the money-integrity gate:

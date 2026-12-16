@@ -705,7 +705,7 @@ aws:
   region: us-east-1                         # default region; multi-region checks state their own region
   # profile: your-aws-profile               # optional; named profile in ~/.aws/config. Omit to use the
   #                                         # active credential chain (env vars, instance role, SSO).
-  # role_env: AWS_ROLE_ARN                  # optional; names the variable holding a role ARN to assume
+  # role_env: AWS_ROLE_ARN                  # optional; doctor checks it is set; to act through a role use a profile that assumes it
   tier: read-only                           # read-only | elevated; audits require read-only
   # cost_checks: true                       # optional, default true; set false to skip the Cost & Resource
   #                                         # Optimization section even when the cost permissions are present
@@ -731,7 +731,7 @@ The AWS CLI is a prerequisite for the AWS skills (install AWS CLI v2 from your p
 
 1. **Named profile (recommended on a workstation).** Configure a profile in `~/.aws/config` (SSO or access keys) and set `aws.profile`. Every skill command passes `--profile` and `--region` explicitly, so nothing depends on ambient shell state.
 2. **Active credential chain (CI, instance roles).** Leave `profile` unset; the environment variables, instance role, or SSO session already in effect become the identity.
-3. **Assumed role.** Set `role_env: AWS_ROLE_ARN` and export that variable with the role ARN; the skills assume it on top of the active chain.
+3. **Assumed role.** Point `aws.profile` at a profile in `~/.aws/config` that assumes the role (`role_arn` plus `source_profile` or `credential_source`); the AWS CLI assumes it for every command, and `account_id` pins the account it must land in. The skills never call `sts assume-role` themselves. `role_env` only records which variable holds the role ARN for your own tooling: doctor checks that the variable is set, and nothing else reads it.
 
 ### Scopes per tier
 

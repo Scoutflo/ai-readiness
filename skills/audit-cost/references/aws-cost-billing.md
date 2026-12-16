@@ -1,7 +1,7 @@
 # audit-cost (AWS): billing, commitments, governance and the business view
 
-Area 1 (billing and commitments), area 11 (governance), area 12 (our own
-platform's footprint) and area 13 (the business view) of
+Area 1 (billing and commitments), area 11 (governance), area 12 (the tooling
+footprint) and area 13 (the business view) of
 [audit-cost](../SKILL.md). The hard rules, the target and region rule and the
 existing checks COST-AWS-001…027 are in [aws-cost.md](aws-cost.md); this file
 adds COST-AWS-028…035, 059 and 060. Every block here is read-only, checks the target and the
@@ -11,7 +11,7 @@ identity before its first read, and says `unknown` when a read fails.
 
 - **Find out who owns the bill before pricing any server saving.** When a
   reseller or another account holds the commitment, a server saving below the
-  plan does not lower the customer's bill until the plan is rebalanced or ends.
+  plan does not lower your bill until the plan is rebalanced or ends.
   Such rows use timing `behind-commitment` until the terms are known.
 - **Label every figure.** Cost Explorer amounts are `measured` (they are what
   was billed). A saving built from them, or from the price list, is `estimated`.
@@ -30,8 +30,8 @@ identity before its first read, and says `unknown` when a read fails.
 | COST-AWS-032 | Guardrails off: no budgets, no anomaly monitors, advisors not enrolled | `budgets describe-budgets`, `ce get-anomaly-monitors`, `compute-optimizer get-enrollment-status`, `cost-optimization-hub list-enrollment-statuses` | `budgets:ViewBudget`, `ce:GetAnomalyMonitors`, `compute-optimizer:GetEnrollmentStatus`, `cost-optimization-hub:ListEnrollmentStatuses` | Presence fact |
 | COST-AWS-033 | Tag coverage by spend, and stale tags | `ce list-cost-allocation-tags`, `ce get-cost-and-usage` grouped by tag | `ce:ListCostAllocationTags`, `ce:GetCostAndUsage` | Measured share of spend |
 | COST-AWS-034 | Cost per product, client or unit, with a shared-cost rule | COST-AWS-033 output plus traffic or usage per client | as COST-AWS-033 | Measured or estimated allocation; never a saving |
-| COST-AWS-035 | Our own platform's footprint and its return | `resourcegroupstaggingapi get-resources` and `ce get-cost-and-usage` for the platform tag | `tag:GetResources`, `ce:GetCostAndUsage` | Measured cost; the return figure is estimated |
-| COST-AWS-059 | Detailed export present (CUR 2.0, FOCUS 1.x, legacy CUR), its settings and whether its data is current; preferred over Cost Explorer for per-resource and amortised cost | `bcm-data-exports list-exports`, `get-export`, `cur describe-report-definitions` (us-east-1), `s3api list-objects-v2` on the export prefix (partition names only) | `bcm-data-exports:ListExports`, `bcm-data-exports:GetExport`, `cur:DescribeReportDefinitions`, `s3:ListBucket` on the export bucket | Presence fact; amounts imported from the customer-run query are `measured` (provider-billed) |
+| COST-AWS-035 | The tooling footprint (vendor and platform agents) and its return | `resourcegroupstaggingapi get-resources` and `ce get-cost-and-usage` for the platform tag | `tag:GetResources`, `ce:GetCostAndUsage` | Measured cost; the return figure is estimated |
+| COST-AWS-059 | Detailed export present (CUR 2.0, FOCUS 1.x, legacy CUR), its settings and whether its data is current; preferred over Cost Explorer for per-resource and amortised cost | `bcm-data-exports list-exports`, `get-export`, `cur describe-report-definitions` (us-east-1), `s3api list-objects-v2` on the export prefix (partition names only) | `bcm-data-exports:ListExports`, `bcm-data-exports:GetExport`, `cur:DescribeReportDefinitions`, `s3:ListBucket` on the export bucket | Presence fact; amounts imported from the query you run outside the audit are `measured` (provider-billed) |
 | COST-AWS-060 | EKS split cost allocation data in an export; preferred for cost per cluster and namespace | `get-export` table configuration `INCLUDE_SPLIT_COST_ALLOCATION_DATA`, legacy `AdditionalSchemaElements`, `eks list-clusters` | as COST-AWS-059, plus `eks:ListClusters` | Presence fact; imported split cost is `measured` |
 
 Cost Explorer charges for each API request (USD 0.01 at the time of writing;
@@ -135,14 +135,14 @@ fi
   savings cash, and put this ask list in the report and the Decisions Pending
   list:
   1. Commitment ID, the account that owns it, term and end date.
-  2. Shared pool or dedicated to this customer; whether the charge falls when
+  2. Shared pool or dedicated to your accounts; whether the charge falls when
      usage falls.
   3. The reseller's rate against AWS's rate.
-  4. Whether the customer may buy its own plans (it can breach the contract).
+  4. Whether you may buy your own plans (it can breach the contract).
   5. Migration credits (`map-migrated` tags), support plan, Marketplace charges.
 - `COST-AWS-029`: savings on plan-eligible compute up to `above_plan_usd` are
   cash this quarter. Anything beyond it waits until the plan is rebalanced or
-  ends: timing `behind-commitment`, with the end date from the customer. In the
+  ends: timing `behind-commitment`, with the end date from your team or the reseller. In the
   field, October showed about $13,100 inside a $13-an-hour plan and about $1,550
   above it; only the $1,550 could fall at once.
 - A failed read prints `unknown` and the row stays out of the totals.
@@ -217,7 +217,7 @@ fi
 **Expected and what it means.** Database usage already shown as covered needs
 no new plan. Usage billed as `Usage` on an eligible class is a candidate: an
 `estimated` row with rule `open-decision` (who may buy, and through whom), so
-its realistic value is 0 until the customer decides. An ineligible class is a
+its realistic value is 0 until you decide. An ineligible class is a
 presence fact: a newer class would make it eligible.
 
 ## 5. Payer view and other accounts (COST-AWS-031)
@@ -277,13 +277,13 @@ if O=$(rd COST-AWS-031 aws_global organizations describe-organization); then
     | if $o.MasterAccountId == $me then "COST-AWS-031 this is the payer account: COST-AWS-026 lists every billed account"
       else "COST-AWS-031 member account of an organization: other accounts exist; COST-AWS-026 cannot list them from here" end'
 else
-  echo "COST-AWS-031 payer view not available: other accounts unknown; ask the customer for every billed account"
+  echo "COST-AWS-031 payer view not available: other accounts unknown; list every billed account in the scope"
 fi
 ```
 
 **Expected and what it means.** Only a successful read from the payer makes
 COST-AWS-026 complete. Any other result means "other accounts unknown, asked
-customer"; never "single account". Put the question in the ask list on day one.
+the bill owner"; never "single account". Put the question in the ask list on day one.
 
 ## 6. Guardrails (COST-AWS-032)
 
@@ -349,7 +349,7 @@ fi
 
 **Expected and what it means.** Zero budgets or zero anomaly monitors is a
 finding: nobody is told when the bill jumps. Advisors not enrolled need a
-customer write and about a day before results; ask on day one (COST-AWS-025).
+write by your team and about a day before results; ask on day one (COST-AWS-025).
 These are free to fix and are also scored by audit-aws (AWS-071).
 
 ## 7. Tag coverage and the business view (COST-AWS-033, COST-AWS-034)
@@ -403,7 +403,7 @@ PREV="$(date -u -v-1m +%Y-%m-01 2>/dev/null || date -u -d "$FIRST -1 month" +%Y-
 if T=$(rd COST-AWS-033 aws_global ce list-cost-allocation-tags --status Active); then
   printf '%s' "$T" | jq -r '[.CostAllocationTags[]?.TagKey] | "active cost-allocation tags: \(join(", "))"'
 fi
-TAG_KEY="Environment"   # example; use each active key the customer names (owner, product, client, environment)
+TAG_KEY="Environment"   # example; use each active key you name (owner, product, client, environment)
 if S=$(rd COST-AWS-033 aws_global ce get-cost-and-usage --time-period "Start=$PREV,End=$FIRST" \
      --granularity MONTHLY --metrics UnblendedCost --group-by "Type=TAG,Key=$TAG_KEY"); then
   printf '%s' "$S" | jq -c --arg k "$TAG_KEY" '[.ResultsByTime[]?.Groups[]? | {value: (.Keys[0] | sub("^[^$]*\\$"; "")), usd: (.Metrics.UnblendedCost.Amount | tonumber)}]
@@ -427,11 +427,11 @@ fi
   of spend outside the commitment beside it. This is a business view; it is
   never a saving and never enters the build-up.
 
-## 8. Our own platform's footprint (COST-AWS-035)
+## 8. The tooling footprint (COST-AWS-035)
 
-When Scoutflo or another vendor installed agents, clusters, Argo CD,
-Prometheus or Kafka for the customer, the report says what that footprint costs
-and what it returns. Ask the customer which tag marks it, then read:
+When a vendor or your platform team installed agents, clusters, Argo CD,
+Prometheus or Kafka, the report says what that footprint costs and what it
+returns. Name the tag that marks it, then read:
 
 ```bash
 set -eu
@@ -479,8 +479,8 @@ printf '%s' "$AWS_ID" | jq -r --arg label "$AWS_LABEL" --arg region "$AWS_REGION
 ACCOUNT=$(printf '%s' "$AWS_ID" | jq -r .Account)
 FIRST="$(date -u +%Y-%m-01)"
 PREV="$(date -u -v-1m +%Y-%m-01 2>/dev/null || date -u -d "$FIRST -1 month" +%Y-%m-01)"
-PLATFORM_TAG_KEY="managed-by"     # example; the key the customer names
-PLATFORM_TAG_VALUE="scoutflo"     # example; the value the customer names
+PLATFORM_TAG_KEY="managed-by"     # example; the key that marks the footprint
+PLATFORM_TAG_VALUE="scoutflo"     # example; the value that marks the footprint
 if G=$(rd COST-AWS-035 aws_cli resourcegroupstaggingapi get-resources --tag-filters "Key=$PLATFORM_TAG_KEY,Values=$PLATFORM_TAG_VALUE"); then
   printf '%s' "$G" | jq -c '{platform_resources: ([.ResourceTagMappingList[]?] | length),
     by_service: ([.ResourceTagMappingList[]?.ResourceARN | split(":")[2]] | group_by(.) | map({(.[0]): length}) | add // {})}'
@@ -510,8 +510,8 @@ Cost Explorer could not, so the run looks for one first and prefers it.
 folders in the export bucket are reads. Querying the data is not: Athena writes
 every result to S3, and downloading the Parquet files copies the whole bill.
 So the run never runs Athena and never calls `s3api get-object`. It records the
-export, checks the data is current, and gives the customer a query to run. The
-operator imports the result.
+export, checks the data is current, and prints a query for you to run outside the
+audit. You import the result.
 
 ```bash
 set -eu
@@ -568,7 +568,7 @@ aws_s3() {
   if [ -n "$AWS_PROFILE_CFG" ]; then aws --profile "$AWS_PROFILE_CFG" --region "$S3R" "$@"
   else aws --region "$S3R" "$@"; fi
 }
-ROWS=""; DE_OK=0; CUR_OK=0; GE_FAIL=0; GE_NAMES=""
+ROWS=""; DE_OK=0; CUR_OK=0; GE_FAIL=0; GE_NAMES=""; GE_BAD=0; GB_NAMES=""
 # COST-AWS-059: Data Exports (CUR 2.0, FOCUS). The API answers only in us-east-1.
 if L=$(rd COST-AWS-059 aws_global bcm-data-exports list-exports); then
   DE_OK=1
@@ -593,7 +593,7 @@ if L=$(rd COST-AWS-059 aws_global bcm-data-exports list-exports); then
          include_split: ($cfg.INCLUDE_SPLIT_COST_ALLOCATION_DATA // "unset"),
          selects_resource_id: ($q | test("line_item_resource_id|ResourceId")),
          selects_split: ($q | test("split_line_item_split_cost")),
-         table_configurations: $tc}') || { echo "COST-AWS-059 unknown: export $ARN returned a definition this block cannot read" >&2; continue; }
+         table_configurations: $tc}') || { GE_BAD=$((GE_BAD+1)); GB_NAMES="${GB_NAMES:+$GB_NAMES, }$EN"; echo "COST-AWS-059 unknown: export $EN returned a definition this block cannot read; the verdict below counts it"; continue; }
     KIND=$(printf '%s' "$ROW" | jq -r .kind)
     if [ "$KIND" = cur2 ] || [ "$KIND" = focus ]; then
       S3R=$(printf '%s' "$ROW" | jq -r '.s3_region // empty'); [ -n "$S3R" ] || S3R="$AWS_REGION_CFG"
@@ -633,7 +633,7 @@ fi
 printf '%s' "$ROWS" | jq -sc '{exports: .}'
 if [ "$DE_OK" = 1 ] || [ "$CUR_OK" = 1 ]; then
   printf '%s' "$ROWS" | jq -rs --arg now "$THIS_PERIOD" --arg me "$ACCOUNT" --arg de "$DE_OK" --arg cur "$CUR_OK" \
-    --arg gefail "$GE_FAIL" --arg genames "$GE_NAMES" '
+    --arg gefail "$GE_FAIL" --arg genames "$GE_NAMES" --arg gebad "$GE_BAD" --arg gbnames "$GB_NAMES" '
     # Current first, then the latest dated partition; an undated partition sorts last.
     def pref: sort_by([(if .current == "yes" then 0 elif .current == "unknown" then 1 else 2 end),
       ((.latest_partition // "") | if test("^[0-9]{4}-[0-9]{2}$") then -(sub("-"; "") | tonumber) else 0 end)]);
@@ -641,13 +641,15 @@ if [ "$DE_OK" = 1 ] || [ "$CUR_OK" = 1 ]; then
     | (map(select(.kind == "focus" and .status != "UNHEALTHY")) | pref) as $f
     | (map(select(.kind == "legacy-cur" and .include_resources == "TRUE" and .status != "ERROR_PERMISSIONS" and .status != "ERROR_NO_BUCKET")) | pref) as $l
     | (map(select(.kind == "cur2" or .kind == "focus" or .kind == "legacy-cur"))) as $any
-    | (if ($c | length) > 0 then "COST-AWS-059 preferred source: CUR 2.0 export \($c[0].name) with resource IDs, \($c[0].granularity) rows, latest partition \($c[0].latest_partition), current: \($c[0].current); give the customer the CUR 2.0 query and import its CSV"
-       elif ($f | length) > 0 then "COST-AWS-059 preferred source: FOCUS export \($f[0].name) (\($f[0].table)), latest partition \($f[0].latest_partition), current: \($f[0].current); give the customer the FOCUS query and import its CSV"
-       elif ($l | length) > 0 then "COST-AWS-059 preferred source: legacy CUR \($l[0].name) with resource IDs, last delivery \($l[0].last_refreshed // "unknown"); give the customer the query adapted to its Athena table; recommend moving to CUR 2.0"
-       elif ($gefail | tonumber) > 0 then "COST-AWS-059 unknown: \($gefail) export(s) listed (\($genames)) but not readable (grant bcm-data-exports:GetExport); do not recommend a new export until they are read"
+    | (if ($c | length) > 0 then "COST-AWS-059 preferred source: CUR 2.0 export \($c[0].name) with resource IDs, \($c[0].granularity) rows, latest partition \($c[0].latest_partition), current: \($c[0].current); run the CUR 2.0 query outside the audit and import its CSV"
+       elif ($f | length) > 0 then "COST-AWS-059 preferred source: FOCUS export \($f[0].name) (\($f[0].table)), latest partition \($f[0].latest_partition), current: \($f[0].current); run the FOCUS query outside the audit and import its CSV"
+       elif ($l | length) > 0 then "COST-AWS-059 preferred source: legacy CUR \($l[0].name) with resource IDs, last delivery \($l[0].last_refreshed // "unknown"); run the query adapted to its Athena table outside the audit; recommend moving to CUR 2.0"
+       elif ($gefail | tonumber) > 0 or ($gebad | tonumber) > 0 then
+         ([(if ($gefail | tonumber) > 0 then "COST-AWS-059 unknown: \($gefail) export(s) listed (\($genames)) but not readable (grant bcm-data-exports:GetExport); do not recommend a new export until they are read" else empty end),
+           (if ($gebad | tonumber) > 0 then "COST-AWS-059 unknown: \($gebad) export(s) returned an unreadable definition (\($gbnames)); do not recommend a new export until they are read" else empty end)] | join("\n"))
        elif ($any | length) > 0 then "COST-AWS-059 an export exists (\([$any[].name] | join(", "))) but none gives per-resource cost: recommend a CUR 2.0 export with resource IDs"
-       elif $de == "1" and $cur == "1" then "COST-AWS-059 no CUR 2.0, FOCUS or legacy CUR export visible from this account: Cost Explorer stays the source; recommend a CUR 2.0 export (customer write)"
-       else "COST-AWS-059 no export found in the reads that worked; the rest are unknown: Cost Explorer stays the source until the customer confirms" end),
+       elif $de == "1" and $cur == "1" then "COST-AWS-059 no CUR 2.0, FOCUS or legacy CUR export visible from this account: Cost Explorer stays the source; recommend a CUR 2.0 export (a write you make, not the audit)"
+       else "COST-AWS-059 no export found in the reads that worked; the rest are unknown: Cost Explorer stays the source until you confirm" end),
       (if ($c | length) == 0 and ($f | length) == 0 and ($l | length) == 0
        then "COST-AWS-059 limit: Cost Explorer gives resource-level cost for the last 14 days only and only for opted-in services, no amortised commitment cost per resource beyond that, no container split, and under a reseller may not match the invoice"
        else empty end),
@@ -661,10 +663,10 @@ fi
 EKS_N=unknown
 if E=$(rd COST-AWS-060 aws_cli eks list-clusters); then EKS_N=$(printf '%s' "$E" | jq '[.clusters[]?] | length'); fi
 # Split cost allocation is an account-level setting: a region with no cluster does not make it "not applicable".
-printf '%s' "$ROWS" | jq -rs --arg eks "$EKS_N" --arg region "$AWS_REGION_CFG" --arg de "$DE_OK" --arg cur "$CUR_OK" --arg gefail "$GE_FAIL" '
+printf '%s' "$ROWS" | jq -rs --arg eks "$EKS_N" --arg region "$AWS_REGION_CFG" --arg de "$DE_OK" --arg cur "$CUR_OK" --arg gefail "$GE_FAIL" --arg gebad "$GE_BAD" '
   (map(select((.kind == "cur2" or .kind == "legacy-cur") and .include_split == "TRUE"))) as $s
   | if ($s | length) > 0 then "COST-AWS-060 split cost allocation data is configured in export \($s[0].name)\(if ($s[0].selects_split | not) then ", but its query does not select the split_line_item_* columns" else "" end); confirm rows with the cluster query, then prefer it to Kubecost, OpenCost or Prometheus for per-namespace cost"
-    elif ($gefail | tonumber) > 0 then "COST-AWS-060 unknown: \($gefail) listed export(s) could not be read; split cost allocation data may be configured in them"
+    elif ($gefail | tonumber) + ($gebad | tonumber) > 0 then "COST-AWS-060 unknown: \(($gefail | tonumber) + ($gebad | tonumber)) listed export(s) could not be read; split cost allocation data may be configured in them"
     elif $de == "0" and $cur == "0" then "COST-AWS-060 unknown: exports could not be read"
     elif $eks == "0" then "COST-AWS-060 no EKS cluster seen in \($region); clusters in other regions are not checked. Split cost allocation data is not in any visible export: if the account runs EKS in another region, recommend the opt-in and a CUR 2.0 export with split data"
     else "COST-AWS-060 split cost allocation data is not in any visible export (EKS clusters in \($region): \($eks)): recommend the opt-in and a CUR 2.0 export with split data; per-namespace cost continues with COST-K8S-008 and COST-K8S-014" end'
@@ -685,30 +687,32 @@ printf '%s' "$ROWS" | jq -rs --arg eks "$EKS_N" --arg region "$AWS_REGION_CFG" -
   cannot read is counted: when nothing else is preferred, COST-AWS-059 says
   `unknown: N export(s) listed (names) but not readable (grant
   bcm-data-exports:GetExport)`, COST-AWS-060 is `unknown` too, and the run
-  recommends no new export.
+  recommends no new export. An export whose definition `get-export` returns
+  but the block cannot parse is counted the same way: `COST-AWS-059 unknown:
+  N export(s) returned an unreadable definition (names)`.
 - When several exports qualify, the preferred one is current first, then the
   one with the latest partition, so a stale export never wins over a current one.
 - A CUR 2.0 or FOCUS export with no dated `BILLING_PERIOD=YYYY-MM` folder is
   `current: unknown`, not behind: the run says the partition layout could not be
-  read. (AWS documents this folder naming for exports in general; we have not
-  confirmed it for FOCUS.) "Behind" is said only when a dated partition exists
+  read. (AWS documents this folder naming for exports in general; it is not
+  confirmed for FOCUS.) "Behind" is said only when a dated partition exists
   and is old.
 
 **Expected and what it means (COST-AWS-059).**
 
 - **An export with resource IDs exists.** Record it in the coverage section as
   the preferred source for per-resource and amortised cost. Cost Explorer stays
-  the source for the checks that read it, and for the forecast. Then send the
-  customer the matching query below. If the latest partition is not this month
+  the source for the checks that read it, and for the forecast. Then run the
+  matching query below outside the audit. If the latest partition is not this month
   (a new month gets a day or two of grace), or the status is `UNHEALTHY`, say
   the export is behind and name the date of the data you use.
 - **No export, or none with resource IDs.** Cost Explorer stays the source. Put
-  the limit line in the report's limits section, and add a recommendation: the
-  customer creates a CUR 2.0 export with resource IDs (Billing and Cost
+  the limit line in the report's limits section, and add a recommendation: you
+  create a CUR 2.0 export with resource IDs (Billing and Cost
   Management console, Data Exports, Create, Standard data export, CUR 2.0,
-  Include resource IDs). That is the customer's write, never ours. AWS states
+  Include resource IDs). That is your write, never the audit's. AWS states
   that Cost and Usage Reports are free of charge and standard S3 rates apply;
-  we found no separate price page for Data Exports, so treat CUR 2.0 the same
+  no separate price page for Data Exports was found, so treat CUR 2.0 the same
   until AWS says otherwise. Running Athena on it is charged by Athena.
 - **From a member account.** A member account's export covers that account
   only, and the payer's exports are not visible from it. "None visible" from a
@@ -719,8 +723,8 @@ printf '%s' "$ROWS" | jq -rs --arg eks "$EKS_N" --arg region "$AWS_REGION_CFG" -
   the export name. They replace Cost Explorer estimates of a resource's current
   cost; they are never a saving on their own.
 
-**The customer-run query: CUR 2.0** (per resource, one month, billed and
-amortised). The customer runs it in Athena against the table the export's
+**The query you run: CUR 2.0** (per resource, one month, billed and
+amortised). Run it in Athena, outside the audit, against the table the export's
 `create-table.sql` or CloudFormation template created, with `billing_period`
 set to the last full month. Unused commitment has no resource; it comes out as
 rows with an empty `resource_id`, kept as their own line.
@@ -747,7 +751,7 @@ GROUP  BY 1, 2, 3, 4
 ORDER  BY amortized_usd DESC
 ```
 
-**The customer-run query: FOCUS** (1.0 or 1.2 with AWS columns). FOCUS
+**The query you run: FOCUS** (1.0 or 1.2 with AWS columns). FOCUS
 already carries the amortised figure as `EffectiveCost`.
 
 ```sql
@@ -783,9 +787,9 @@ export holds only its own cost and usage; under AWS Billing Conductor the
 payer can produce a pro forma CUR 2.0 per billing group, which carries the
 group's pricing rather than AWS's invoice and has an empty invoice column; and
 split cost allocation data is turned off for a pro forma export. What a
-reseller's customer sees in a linked account depends on how the reseller set
-this up, and we have not verified it beyond those pages. So under a reseller
-(COST-AWS-028), label figures from the customer's own export as "pro forma or
+reseller's client sees in a linked account depends on how the reseller set
+this up, and it is not verified beyond those pages. So under a reseller
+(COST-AWS-028), label figures from your own export as "pro forma or
 account-level; may differ from the invoice" until the reseller confirms, and
 use the FOCUS `InvoiceIssuerName` column, when present, to show who invoices.
 
@@ -795,8 +799,8 @@ requested (or by the higher of requests and use, with Amazon Managed Service
 for Prometheus or CloudWatch Container Insights). It is not in Cost Explorer.
 
 - **No read of the opt-in.** The opt-in lives in Cost Management preferences,
-  and AWS documents no API or CLI read for it (we checked the Billing
-  `GetBillingPreferences` features; split data is not among them). The readable
+  and AWS documents no API or CLI read for it (the Billing
+  `GetBillingPreferences` features were checked; split data is not among them). The readable
   sign is an export configured with it: CUR 2.0
   `INCLUDE_SPLIT_COST_ALLOCATION_DATA = TRUE` in `get-export`, or a legacy CUR
   with `SPLIT_COST_ALLOCATION_DATA` in `AdditionalSchemaElements`. Rows in the
@@ -812,7 +816,7 @@ for Prometheus or CloudWatch Container Insights). It is not in Cost Explorer.
   no cluster was seen there, that other regions are not checked, and keeps the
   recommendation conditional: if the account runs EKS in another region, opt in
   as below. It never says "not applicable".
-- **Not configured.** A recommendation, the customer's write: the management
+- **Not configured.** A recommendation, your write: the management
   account (or a standalone account) opts in under Cost Management preferences,
   Split cost allocation data, Amazon EKS, then adds split cost allocation data
   and resource IDs to a CUR 2.0 export. It applies from the current month on,
@@ -821,12 +825,12 @@ for Prometheus or CloudWatch Container Insights). It is not in Cost Explorer.
   method. Meanwhile the Kubernetes lane continues with Kubecost, OpenCost or
   Prometheus (COST-K8S-008, COST-K8S-014).
 
-**The customer-run query: EKS split cost per cluster and namespace** (CUR 2.0
+**The query you run: EKS split cost per cluster and namespace** (CUR 2.0
 with split data and resource IDs). The EKS tags `aws:eks:cluster-name` and
 `aws:eks:namespace` are cost allocation tags on the split rows. The spelling of
 their keys inside the `resource_tags` map is not documented for EKS (the S3
-example turns `aws:s3:PrefixLevel1` into `aws_s3_prefix_level1`), so the
-customer runs the key query first and uses the keys it returns.
+example turns `aws:s3:PrefixLevel1` into `aws_s3_prefix_level1`), so run
+the key query first and use the keys it returns.
 
 ```sql
 SELECT DISTINCT k
@@ -893,5 +897,5 @@ or `s3 cp` on export data,
 `organizations` anything but `describe-*`/`list-*`,
 `resourcegroupstaggingapi tag-resources`, `resourcegroupstaggingapi untag-resources`.
 Enrolling an advisor, creating a budget, creating an export, opting in to split
-cost allocation data and running the export queries are the customer's writes;
-the report asks for them.
+cost allocation data and running the export queries are your writes, outside the audit;
+the report lists them.

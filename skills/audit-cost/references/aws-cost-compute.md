@@ -86,6 +86,8 @@ SAFETY="1.15"   # keep 15% above the measured memory peak; example, tune per wor
 START="$(date -u -v-14d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '14 days ago' +%Y-%m-%dT%H:%M:%SZ)"
 END="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 if R=$(rd COST-AWS-036 aws_cli compute-optimizer get-ec2-instance-recommendations); then
+  # Say what the read found even when nothing is over-provisioned: silence must never look like "did not run".
+  printf '%s' "$R" | jq -r '"COST-AWS-036: \([.instanceRecommendations[]?] | length) recommendation(s) read, \([.instanceRecommendations[]? | select(.finding == "OVER_PROVISIONED" or .finding == "Overprovisioned")] | length) over-provisioned"'
   printf '%s' "$R" | jq -r '.instanceRecommendations[]? | select(.finding == "OVER_PROVISIONED" or .finding == "Overprovisioned")
     | [(.instanceArn | split("/") | last), .currentInstanceType, (.recommendationOptions[0].instanceType // ""),
        ([.utilizationMetrics[]?.name] | index("MEMORY") != null)] | @tsv' |
@@ -127,6 +129,8 @@ SETS_END
           else "COST-AWS-036 \($id) \($cur) -> \($rec): safe on memory (peak \($used / 1024 | floor) GiB of \($r / 1024 | floor) GiB)" end'
     fi
   done
+else
+  echo "COST-AWS-036 unknown: compute-optimizer get-ec2-instance-recommendations failed (not enrolled, denied or unreachable); rightsizing was not assessed"
 fi
 ```
 

@@ -102,7 +102,7 @@ Flags:
 | `--out DIR` | Run directory for `matrix.tsv`. Default: `${SCOUTFLO_AUDIT_DIR:-./scoutflo-audits}/doctor/<UTC date>` — the `SCOUTFLO_AUDIT_DIR` env var if exported, else `./scoutflo-audits` (same as Step 0; `reports_dir` is not read here) |
 | `--config FILE` | Config to read. Default: `~/.scoutflo/toolkit.yaml` |
 | `--slack-test` | Send the Slack webhook test post. Only after explicit user confirmation; see below |
-| `--cost-preflight` | Also run the AWS cost-read preflight (`report-standard/cost-preflight.sh`): one cheap read per cost IAM action group, one `cost-read:<group>` row each. Off by default, because it makes about 25 reads and four of them are Cost Explorer requests, which AWS bills at $0.01 each. Its rows are `pass` or `skipped`, never `fail`, so exit codes do not change |
+| `--cost-preflight` | Also run the AWS cost-read preflight (`report-standard/cost-preflight.sh`): one cheap read per cost IAM action group, one `cost-read:<group>` row each. Off by default, because it makes about 26 reads and four of them are Cost Explorer requests, which AWS bills at $0.01 each. Its rows are `pass` or `skipped`, never `fail`, so exit codes do not change |
 
 ## Step 2: Interpret the results
 
@@ -128,7 +128,7 @@ Result vocabulary:
 - `warn`: an advisory condition, not proof of a failed provider read.
 - `fail`: the check ran and failed. The hint says why and what to fix.
 - `env-missing`: the block names a `*_env` variable that is not set in this shell. The integration's live checks are recorded as `skipped`, never attempted, so no empty Authorization header is ever sent.
-- `skipped`: not attempted for a stated reason (unconfigured, blocked by `env-missing`, or the Slack post awaiting confirmation). Skipped rows never fail the run.
+- `skipped`: not attempted for a stated reason (unconfigured, blocked by `env-missing`, or the Slack post awaiting confirmation), or an informational read that ran and did not pass. The optional `cost-permissions` and `cost-read:<group>` rows use `skipped` for a read that ran and came back `DENIED`, `NOT-ENROLLED`, `ERROR` or similar; the hint carries that result and the AWS error code. Those rows exclude the audit checks they block; they are not a doctor failure. Skipped rows never fail the run.
 
 Exit code precedence: `2` (env var missing) wins over `3` (live check failed), because loading the selected variable from the secret store may fix the live checks too. Fix in that order.
 
@@ -216,6 +216,18 @@ echo "doctor_exit=$?"
 # Expect: doctor_exit=0 and a slack webhook-post row with result pass, http_code 200.
 ```
 
+## The AWS cost-read preflight
+
+`--cost-preflight` is opt-in. It makes about 26 read-only AWS calls, and four of them are Cost Explorer requests, which AWS bills at $0.01 each (https://aws.amazon.com/aws-cost-management/aws-cost-explorer/pricing/, read 2026-12-15). Run it only when the user is about to run `audit-cost` or the audit-aws cost section and wants to know which cost checks will be excluded. Tell the user about the billed reads and ask first; if declined or unanswered, run doctor without the flag.
+
+```bash
+# Only after the user has agreed to the billed Cost Explorer reads.
+sh "${CLAUDE_PLUGIN_ROOT}/skills/doctor/scripts/doctor.sh" --out "${OUT_DIR}" --cost-preflight
+echo "doctor_exit=$?"
+```
+
+Each `cost-read:<group>` row is `pass` or `skipped`. A `skipped` row with `DENIED` means the audit excludes the checks named after `blocks`, with that reason; it does not fail doctor and does not change the exit code. If the preflight itself could not run, one `cost-read-preflight` row says why (the script's own error line, or the identity reason) and how to rerun it by hand. Read timeouts follow `AWS_CONNECT_TIMEOUT` (default 5 s) and `AWS_READ_TIMEOUT` (default 20 s).
+
 ## Fix hints per failure class
 
 The script's hints quote the observed failure shape. This table is the deeper read once you have a row in hand:
@@ -246,6 +258,7 @@ The script's hints quote the observed failure shape. This table is the deeper re
 | `/ready` 404 behind a path-prefixed gateway read as "service down" | Health paths vary by deployment; verify the path, and treat a successful real query as authoritative |
 | Sentry 404 read as "org does not exist" | Wrong region host; probe both region hosts before concluding anything about the org |
 | Grafana health `ok` but every later audit call 403 | The script checks identity via `/api/org` during doctor, not mid-audit; fix the 403 row before any audit |
+| Cost preflight run on every doctor call because "it is only reads" | Cost Explorer bills each request; pass `--cost-preflight` only after the user agrees, and read `DENIED` rows as excluded checks, not a failed doctor |
 | Slack test post fired without asking | The post is visible to the channel; pass `--slack-test` only on explicit confirmation, and `skipped` is a valid state |
 | Secret value printed while debugging a failing check | Debug with the recorded `http_code` and curl exit codes; the script never prints values, and neither should any manual follow-up |
 | A failed doctor row carried into an audit as a "blocked finding" | Doctor failures stop the run; fix and rerun doctor before starting any audit |

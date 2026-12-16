@@ -14,7 +14,7 @@
 #   --cost-preflight  Also run the AWS cost-read preflight
 #                   (report-standard/cost-preflight.sh): one cheap read per
 #                   cost IAM action group, one `cost-read:<group>` row each.
-#                   Off by default: it makes about 25 reads, four of them
+#                   Off by default: it makes about 26 reads, four of them
 #                   billed Cost Explorer requests. Its rows are pass or
 #                   skipped, never fail, so exit codes do not change.
 #
@@ -1917,11 +1917,18 @@ else
                 if [ ! -f "$CP_SCRIPT" ]; then
                   row "$AWS_INT" cost-read-preflight yes "${AWS_ROLE_VAR:-none}" skipped - "report-standard/cost-preflight.sh not found; partial install? update the plugin"
                 else
-                  note "doctor: running ${AWS_INT} cost-read preflight (about 25 read-only calls)"
-                  CP_RC=0
-                  CP_OUT="$(sh "$CP_SCRIPT" --tsv --profile "$AWS_PROFILE_CFG" --region "$AWS_REGION_CFG" --account "$AWS_ACCOUNT" --label "$AWS_INT" 2>/dev/null)" || CP_RC=$?
+                  note "doctor: running ${AWS_INT} cost-read preflight (about 26 read-only calls)"
+                  CP_RC=0; CP_ERR="$(mktemp)"
+                  CP_OUT="$(sh "$CP_SCRIPT" --tsv --profile "$AWS_PROFILE_CFG" --region "$AWS_REGION_CFG" --account "$AWS_ACCOUNT" --label "$AWS_INT" 2>"$CP_ERR")" || CP_RC=$?
                   if [ "$CP_RC" -ne 0 ] || [ -z "$CP_OUT" ]; then
-                    row "$AWS_INT" cost-read-preflight yes "${AWS_ROLE_VAR:-none}" skipped - "the cost-read preflight did not run (exit ${CP_RC}); run it by hand: sh report-standard/cost-preflight.sh"
+                    # The reason: the script's own "cost-preflight:" line, else (exit 3)
+                    # the NOT-RUN hint of its first row. cost-preflight never prints a
+                    # secret; the reason is still cut to one line of 200 characters.
+                    CP_WHY="$(grep -m1 '^cost-preflight:' "$CP_ERR" 2>/dev/null || true)"
+                    [ -n "$CP_WHY" ] || CP_WHY="$(printf '%s\n' "$CP_OUT" | awk -F'\t' 'NF >= 7 { print $7; exit }')"
+                    [ -n "$CP_WHY" ] || CP_WHY="$(grep -m1 . "$CP_ERR" 2>/dev/null || true)"
+                    CP_WHY="$(printf '%s' "${CP_WHY:-no output}" | tr '\t\r' '  ' | cut -c1-200)"
+                    row "$AWS_INT" cost-read-preflight yes "${AWS_ROLE_VAR:-none}" skipped - "the cost-read preflight did not run (exit ${CP_RC}: ${CP_WHY}); run it by hand: sh \"\${CLAUDE_PLUGIN_ROOT}/report-standard/cost-preflight.sh\""
                   else
                     _tab="$(printf '\t')"
                     while IFS="$_tab" read -r cp_c cp_r cp_e cp_g cp_a cp_b cp_t; do
@@ -1932,6 +1939,7 @@ else
 ${CP_OUT}
 CP_ROWS
                   fi
+                  rm -f "$CP_ERR"
                 fi
               fi
             fi

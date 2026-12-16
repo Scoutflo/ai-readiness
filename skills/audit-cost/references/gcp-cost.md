@@ -1,6 +1,6 @@
 # audit-cost (GCP): Deep Per-Resource Cost Check Catalog
 
-Runnable, read-only cost checks for the GCP provider phase of [audit-cost](../SKILL.md). This is a **parallel non-scored section**: every finding here carries `points_recoverable: 0` and `area: cost-optimization`, and none of it enters `score.categories` or `score.excluded` (see [severity-and-scoring.md](../../../report-standard/severity-and-scoring.md#parallel-non-scored-sections)). IDs are `COST-GCP-NNN`, a permanently registered prefix that is distinct from the reliability catalog's `GCP-NNN` in [audit-gcp/references/gcp-checks.md](../../audit-gcp/references/gcp-checks.md), so a reader can tell which axis a finding belongs to at a glance. This is deep, per-resource cost analysis — every finding names a concrete resource (instance, disk, address, snapshot, commitment) with its zone/region, size, age, and utilization — never "the project has waste".
+Runnable, read-only cost checks for the GCP provider phase of [audit-cost](../SKILL.md). Its findings go in the `scoutflo-cost/v1` result ([cost-schema.md](../../../report-standard/cost-schema.md)), carry `area: cost-optimization`, and never enter a readiness score (see [severity-and-scoring.md](../../../report-standard/severity-and-scoring.md#scoring-model)). IDs are `COST-GCP-NNN`, a permanently registered prefix that is distinct from the reliability catalog's `GCP-NNN` in [audit-gcp/references/gcp-checks.md](../../audit-gcp/references/gcp-checks.md), so a reader can tell which axis a finding belongs to at a glance. This is deep, per-resource cost analysis — every finding names a concrete resource (instance, disk, address, snapshot, commitment) with its zone/region, size, age, and utilization — never "the project has waste".
 
 ## 1. The one hard rule
 
@@ -138,6 +138,7 @@ read in this catalog (the Cloud Monitoring utilisation reads this lane shares wi
 - **Currency and period guards.** `costProjection.cost` has `currencyCode`, `units` (a string integer, may be negative), and `nanos` (may be negative), plus a sibling `duration`. Cost recommenders emit a **negative** cost for a saving over a **monthly** window (`duration: "2592000s"`, i.e. 30 days). Treat the figure as `estimated_monthly_savings_usd` only when `currencyCode == "USD"` **and** `duration == "2592000s"`; take the absolute value. A non-USD currency is reported in its own currency and never summed into the USD total; a non-monthly duration is reported per its stated period and never divided to fabricate a monthly number.
 - **Read-only by effect, not verb.** `gcloud recommender recommendations list|describe` reads; `gcloud recommender recommendations mark-*` **mutates** the recommendation lifecycle on Google's side and is forbidden (section 10). Every call this catalog makes is a list/describe/GET.
 - **Large estates: prefer the BigQuery export.** For projects with hundreds of resources, enable the [Recommender BigQuery export](https://cloud.google.com/recommender/docs/bigquery-export/export-recommendations-to-bigquery) once and query all recommenders and locations in a single read, instead of looping the API per zone. Batch the per-location loops in the estate-sizing large path either way.
+- **A BigQuery query is never run silently.** `bq ls` and `bq show` read metadata and cost nothing, but a query job bills the bytes it scans to `BILLING_PROJECT`. Every billing-export query in sections 10 to 10m goes through the `bq_read` helper defined in its block: it runs `bq query --dry_run` first, which sizes the query and is not charged, and runs the real query only when the operator accepted the cost for this run with `SCOUTFLO_GCP_BQ_ACCEPT_COST=1`, and always with `--maximum_bytes_billed` set (the dry-run size, at least 10 MiB, the on-demand minimum per referenced table; `SCOUTFLO_GCP_BQ_MAX_BYTES` sets it explicitly, and a query over it is not run). A query over that cap fails without a charge. Without the opt-in the block prints the query as customer-run with its size, and every figure that query would give is `unknown` (not computed), never zero. Source: [running queries](https://docs.cloud.google.com/bigquery/docs/running-queries) (dry runs are not charged) and [controlling costs](https://docs.cloud.google.com/bigquery/docs/best-practices-costs) (maximum bytes billed, 10 MiB minimum), both read 2026-12-15.
 - **Thresholds and windows are examples; tune to your workloads.** Snapshot-age and idle-day defaults are starting points, not law.
 
 ## 4. Doctor-gate dependency
@@ -489,14 +490,38 @@ BILLING_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_project); [ -n "$BI
 # gcp_billing_export_v1_*, the detailed resource-level export gcp_billing_export_resource_v1_*.
 # Prefer the detailed one: it is the only flavour carrying per-resource rows, and the only one
 # GKE cost allocation can attribute to a cluster/namespace (section 10b).
-BILLING_TABLE="$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null \
-  | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
+# Capture first: on a missing or denied dataset `bq ls` can print its error on STDOUT, and an
+# empty dataset prints nothing at all. Parse only a JSON array; anything else is unknown.
+_T=$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null) && _T=${_T:-[]} \
+  && printf '%s' "$_T" | jq -e 'type == "array"' >/dev/null 2>&1 \
+  || { echo "COST-GCP-023 unknown: bq ls denied or not found on ${BILLING_PROJECT}:${BILLING_DATASET}; not computed"; exit 0; }
+BILLING_TABLE="$(printf '%s' "$_T" | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
 [ -n "$BILLING_TABLE" ] || { echo "no gcp_billing_export_* table in ${BILLING_DATASET}: COST-GCP-023 reports excluded (no spend export). The export is billing-account level and takes a few DAYS to appear and fill."; exit 0; }
 # Last full month NET spend by project, service and SKU. `credits` is unnested because gross
 # cost overstates the bill wherever a discount, promotion or CUD applies — and this number is
 # the denominator every savings figure is read against, so it has to be the real one.
 # Read-only SELECT; no table is created or modified.
-bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson \
+# Query-cost gate (section 3): a query job bills the bytes it scans to BILLING_PROJECT. Dry-run
+# first (sized, not charged); run the real query only when the operator accepted the cost for this
+# run (SCOUTFLO_GCP_BQ_ACCEPT_COST=1), and always under --maximum_bytes_billed. Otherwise print the
+# query as customer-run with its size: the figures it would give are not computed, never zero.
+bq_read() { # ID SQL
+  _id="$1"; _sql="$2"
+  _dry=$(bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --dry_run "$_sql" 2>/dev/null) \
+    || { echo "$_id unknown: dry run refused in ${BILLING_PROJECT} (no bigquery.jobs.create, or the table is not readable); not computed"; return 1; }
+  _bytes=$(printf '%s' "$_dry" | tr '\n' ' ' | sed -n 's/.*process \([0-9][0-9]*\) bytes.*/\1/p')
+  [ -n "$_bytes" ] || { echo "$_id unknown: the dry run reported no size, so the query was not run; not computed"; return 0; }
+  # On-demand billing charges at least 10 MiB per referenced table, so the default cap is that floor.
+  _cap="${SCOUTFLO_GCP_BQ_MAX_BYTES:-}"
+  if [ -z "$_cap" ]; then _cap=$_bytes; [ "$_cap" -ge 10485760 ] || _cap=10485760; fi
+  case "$_cap" in ''|*[!0-9]*) echo "$_id unknown: SCOUTFLO_GCP_BQ_MAX_BYTES is not a byte count; not computed"; return 0 ;; esac
+  if [ "${SCOUTFLO_GCP_BQ_ACCEPT_COST:-0}" != 1 ] || [ "$_bytes" -gt "$_cap" ]; then
+    echo "$_id unknown: not computed. Dry run only: the query scans $_bytes bytes, billed to ${BILLING_PROJECT} (cap $_cap). Customer-run with --maximum_bytes_billed=$_cap, or re-run with SCOUTFLO_GCP_BQ_ACCEPT_COST=1:"
+    printf '%s\n' "$_sql"; return 0
+  fi
+  bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson --maximum_bytes_billed="$_cap" "$_sql"
+}
+bq_read COST-GCP-023 \
 'SELECT project.id AS project, service.description AS service, sku.description AS sku,
         ROUND(SUM(cost), 2) AS gross_usd,
         ROUND(SUM(cost) + SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)), 2) AS net_usd,
@@ -551,15 +576,39 @@ BILLING_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_project); [ -n "$BI
 # roles/bigquery.jobUser, with dataViewer on the dataset. It is resolved above from
 # this target's gcp.billing_project, falling back to its own gcp.project.
 # Discover the table here too: every block in this catalog runs alone in a fresh shell.
-BILLING_TABLE="$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null \
-  | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
+# Capture first: on a missing or denied dataset `bq ls` can print its error on STDOUT, and an
+# empty dataset prints nothing at all. Parse only a JSON array; anything else is unknown.
+_T=$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null) && _T=${_T:-[]} \
+  && printf '%s' "$_T" | jq -e 'type == "array"' >/dev/null 2>&1 \
+  || { echo "COST-GCP-024 unknown: bq ls denied or not found on ${BILLING_PROJECT}:${BILLING_DATASET}; not computed"; exit 0; }
+BILLING_TABLE="$(printf '%s' "$_T" | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
 [ -n "$BILLING_TABLE" ] || { echo "COST-GCP-024 reports excluded, reason: no gcp_billing_export_* table in ${BILLING_DATASET}"; exit 0; }
 # Requires the DETAILED export (gcp_billing_export_resource_v1_*).
 case "$BILLING_TABLE" in
   gcp_billing_export_resource_v1_*) : ;;
   *) echo "COST-GCP-024 reports excluded, reason: only the standard-usage export (${BILLING_TABLE}) is configured; per-cluster and per-namespace attribution needs the detailed resource-level export plus GKE cost allocation on the cluster"; exit 0 ;;
 esac
-bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson \
+# Query-cost gate (section 3): a query job bills the bytes it scans to BILLING_PROJECT. Dry-run
+# first (sized, not charged); run the real query only when the operator accepted the cost for this
+# run (SCOUTFLO_GCP_BQ_ACCEPT_COST=1), and always under --maximum_bytes_billed. Otherwise print the
+# query as customer-run with its size: the figures it would give are not computed, never zero.
+bq_read() { # ID SQL
+  _id="$1"; _sql="$2"
+  _dry=$(bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --dry_run "$_sql" 2>/dev/null) \
+    || { echo "$_id unknown: dry run refused in ${BILLING_PROJECT} (no bigquery.jobs.create, or the table is not readable); not computed"; return 1; }
+  _bytes=$(printf '%s' "$_dry" | tr '\n' ' ' | sed -n 's/.*process \([0-9][0-9]*\) bytes.*/\1/p')
+  [ -n "$_bytes" ] || { echo "$_id unknown: the dry run reported no size, so the query was not run; not computed"; return 0; }
+  # On-demand billing charges at least 10 MiB per referenced table, so the default cap is that floor.
+  _cap="${SCOUTFLO_GCP_BQ_MAX_BYTES:-}"
+  if [ -z "$_cap" ]; then _cap=$_bytes; [ "$_cap" -ge 10485760 ] || _cap=10485760; fi
+  case "$_cap" in ''|*[!0-9]*) echo "$_id unknown: SCOUTFLO_GCP_BQ_MAX_BYTES is not a byte count; not computed"; return 0 ;; esac
+  if [ "${SCOUTFLO_GCP_BQ_ACCEPT_COST:-0}" != 1 ] || [ "$_bytes" -gt "$_cap" ]; then
+    echo "$_id unknown: not computed. Dry run only: the query scans $_bytes bytes, billed to ${BILLING_PROJECT} (cap $_cap). Customer-run with --maximum_bytes_billed=$_cap, or re-run with SCOUTFLO_GCP_BQ_ACCEPT_COST=1:"
+    printf '%s\n' "$_sql"; return 0
+  fi
+  bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson --maximum_bytes_billed="$_cap" "$_sql"
+}
+bq_read COST-GCP-024 \
 'SELECT (SELECT value FROM UNNEST(labels) WHERE key = "goog-k8s-cluster-name")  AS cluster,
         (SELECT value FROM UNNEST(labels) WHERE key = "goog-k8s-namespace")     AS namespace,
         (SELECT value FROM UNNEST(labels) WHERE key = "goog-k8s-workload-name") AS workload,
@@ -630,12 +679,36 @@ BILLING_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_project); [ -n "$BI
 # (--project_id), so it is the project needing bigquery.googleapis.com enabled plus
 # roles/bigquery.jobUser, with dataViewer on the dataset. It is resolved above from
 # this target's gcp.billing_project, falling back to its own gcp.project.
-BILLING_TABLE="$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null \
-  | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
+# Capture first: on a missing or denied dataset `bq ls` can print its error on STDOUT, and an
+# empty dataset prints nothing at all. Parse only a JSON array; anything else is unknown.
+_T=$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null) && _T=${_T:-[]} \
+  && printf '%s' "$_T" | jq -e 'type == "array"' >/dev/null 2>&1 \
+  || { echo "COST-GCP-033 unknown: bq ls denied or not found on ${BILLING_PROJECT}:${BILLING_DATASET}; not computed"; exit 0; }
+BILLING_TABLE="$(printf '%s' "$_T" | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
 [ -n "$BILLING_TABLE" ] || { echo "COST-GCP-033 reports excluded, reason: no billing export table in ${BILLING_DATASET}"; exit 0; }
 # Split every service's spend by the tier marker in its SKU name. Markers are matched
 # case-insensitively and kept in one list so a new tier name is a one-line change.
-bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson \
+# Query-cost gate (section 3): a query job bills the bytes it scans to BILLING_PROJECT. Dry-run
+# first (sized, not charged); run the real query only when the operator accepted the cost for this
+# run (SCOUTFLO_GCP_BQ_ACCEPT_COST=1), and always under --maximum_bytes_billed. Otherwise print the
+# query as customer-run with its size: the figures it would give are not computed, never zero.
+bq_read() { # ID SQL
+  _id="$1"; _sql="$2"
+  _dry=$(bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --dry_run "$_sql" 2>/dev/null) \
+    || { echo "$_id unknown: dry run refused in ${BILLING_PROJECT} (no bigquery.jobs.create, or the table is not readable); not computed"; return 1; }
+  _bytes=$(printf '%s' "$_dry" | tr '\n' ' ' | sed -n 's/.*process \([0-9][0-9]*\) bytes.*/\1/p')
+  [ -n "$_bytes" ] || { echo "$_id unknown: the dry run reported no size, so the query was not run; not computed"; return 0; }
+  # On-demand billing charges at least 10 MiB per referenced table, so the default cap is that floor.
+  _cap="${SCOUTFLO_GCP_BQ_MAX_BYTES:-}"
+  if [ -z "$_cap" ]; then _cap=$_bytes; [ "$_cap" -ge 10485760 ] || _cap=10485760; fi
+  case "$_cap" in ''|*[!0-9]*) echo "$_id unknown: SCOUTFLO_GCP_BQ_MAX_BYTES is not a byte count; not computed"; return 0 ;; esac
+  if [ "${SCOUTFLO_GCP_BQ_ACCEPT_COST:-0}" != 1 ] || [ "$_bytes" -gt "$_cap" ]; then
+    echo "$_id unknown: not computed. Dry run only: the query scans $_bytes bytes, billed to ${BILLING_PROJECT} (cap $_cap). Customer-run with --maximum_bytes_billed=$_cap, or re-run with SCOUTFLO_GCP_BQ_ACCEPT_COST=1:"
+    printf '%s\n' "$_sql"; return 0
+  fi
+  bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson --maximum_bytes_billed="$_cap" "$_sql"
+}
+bq_read COST-GCP-033 \
 'SELECT project.id AS project, service.description AS service,
         CASE WHEN REGEXP_CONTAINS(LOWER(sku.description), r"priority|premium|provisioned throughput") THEN "premium"
              WHEN REGEXP_CONTAINS(LOWER(sku.description), r"batch|standard|flex") THEN "standard"
@@ -895,12 +968,36 @@ BILLING_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_project); [ -n "$BI
 # roles/bigquery.jobUser, with dataViewer on the dataset. It is resolved above from
 # this target's gcp.billing_project, falling back to its own gcp.project.
 TARGET_PROJECT="$GCP_PROJECT"   # the project whose compute bill has no CUD recommendation — this target's, resolved above
-BILLING_TABLE="$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null \
-  | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
+# Capture first: on a missing or denied dataset `bq ls` can print its error on STDOUT, and an
+# empty dataset prints nothing at all. Parse only a JSON array; anything else is unknown.
+_T=$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null) && _T=${_T:-[]} \
+  && printf '%s' "$_T" | jq -e 'type == "array"' >/dev/null 2>&1 \
+  || { echo "COST-GCP-031 unknown: bq ls denied or not found on ${BILLING_PROJECT}:${BILLING_DATASET}; not computed"; exit 0; }
+BILLING_TABLE="$(printf '%s' "$_T" | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
 [ -n "$BILLING_TABLE" ] || { echo "COST-GCP-031 reports the no-recommendation fact only, reason: no export to compute a floor from"; exit 0; }
 # Daily net compute spend over 90 days. The MINIMUM and 5th-percentile days are the committable
 # floor: spend the estate never drops below, even at its quietest.
-bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson \
+# Query-cost gate (section 3): a query job bills the bytes it scans to BILLING_PROJECT. Dry-run
+# first (sized, not charged); run the real query only when the operator accepted the cost for this
+# run (SCOUTFLO_GCP_BQ_ACCEPT_COST=1), and always under --maximum_bytes_billed. Otherwise print the
+# query as customer-run with its size: the figures it would give are not computed, never zero.
+bq_read() { # ID SQL
+  _id="$1"; _sql="$2"
+  _dry=$(bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --dry_run "$_sql" 2>/dev/null) \
+    || { echo "$_id unknown: dry run refused in ${BILLING_PROJECT} (no bigquery.jobs.create, or the table is not readable); not computed"; return 1; }
+  _bytes=$(printf '%s' "$_dry" | tr '\n' ' ' | sed -n 's/.*process \([0-9][0-9]*\) bytes.*/\1/p')
+  [ -n "$_bytes" ] || { echo "$_id unknown: the dry run reported no size, so the query was not run; not computed"; return 0; }
+  # On-demand billing charges at least 10 MiB per referenced table, so the default cap is that floor.
+  _cap="${SCOUTFLO_GCP_BQ_MAX_BYTES:-}"
+  if [ -z "$_cap" ]; then _cap=$_bytes; [ "$_cap" -ge 10485760 ] || _cap=10485760; fi
+  case "$_cap" in ''|*[!0-9]*) echo "$_id unknown: SCOUTFLO_GCP_BQ_MAX_BYTES is not a byte count; not computed"; return 0 ;; esac
+  if [ "${SCOUTFLO_GCP_BQ_ACCEPT_COST:-0}" != 1 ] || [ "$_bytes" -gt "$_cap" ]; then
+    echo "$_id unknown: not computed. Dry run only: the query scans $_bytes bytes, billed to ${BILLING_PROJECT} (cap $_cap). Customer-run with --maximum_bytes_billed=$_cap, or re-run with SCOUTFLO_GCP_BQ_ACCEPT_COST=1:"
+    printf '%s\n' "$_sql"; return 0
+  fi
+  bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson --maximum_bytes_billed="$_cap" "$_sql"
+}
+bq_read COST-GCP-031 \
 'WITH daily AS (
   SELECT DATE(usage_start_time) AS d,
          SUM(cost) + SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)) AS net
@@ -1000,11 +1097,35 @@ BILLING_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_project); [ -n "$BI
 # (--project_id), so it is the project needing bigquery.googleapis.com enabled plus
 # roles/bigquery.jobUser, with dataViewer on the dataset. It is resolved above from
 # this target's gcp.billing_project, falling back to its own gcp.project.
-BILLING_TABLE="$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null \
-  | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
+# Capture first: on a missing or denied dataset `bq ls` can print its error on STDOUT, and an
+# empty dataset prints nothing at all. Parse only a JSON array; anything else is unknown.
+_T=$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null) && _T=${_T:-[]} \
+  && printf '%s' "$_T" | jq -e 'type == "array"' >/dev/null 2>&1 \
+  || { echo "COST-GCP-034 unknown: bq ls denied or not found on ${BILLING_PROJECT}:${BILLING_DATASET}; not computed"; exit 0; }
+BILLING_TABLE="$(printf '%s' "$_T" | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
 [ -n "$BILLING_TABLE" ] || { echo "COST-GCP-034 reports excluded, reason: no export, so billed projects cannot be enumerated"; exit 0; }
 # Every project that billed last month, largest first. Compare this set with the configured set.
-bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson \
+# Query-cost gate (section 3): a query job bills the bytes it scans to BILLING_PROJECT. Dry-run
+# first (sized, not charged); run the real query only when the operator accepted the cost for this
+# run (SCOUTFLO_GCP_BQ_ACCEPT_COST=1), and always under --maximum_bytes_billed. Otherwise print the
+# query as customer-run with its size: the figures it would give are not computed, never zero.
+bq_read() { # ID SQL
+  _id="$1"; _sql="$2"
+  _dry=$(bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --dry_run "$_sql" 2>/dev/null) \
+    || { echo "$_id unknown: dry run refused in ${BILLING_PROJECT} (no bigquery.jobs.create, or the table is not readable); not computed"; return 1; }
+  _bytes=$(printf '%s' "$_dry" | tr '\n' ' ' | sed -n 's/.*process \([0-9][0-9]*\) bytes.*/\1/p')
+  [ -n "$_bytes" ] || { echo "$_id unknown: the dry run reported no size, so the query was not run; not computed"; return 0; }
+  # On-demand billing charges at least 10 MiB per referenced table, so the default cap is that floor.
+  _cap="${SCOUTFLO_GCP_BQ_MAX_BYTES:-}"
+  if [ -z "$_cap" ]; then _cap=$_bytes; [ "$_cap" -ge 10485760 ] || _cap=10485760; fi
+  case "$_cap" in ''|*[!0-9]*) echo "$_id unknown: SCOUTFLO_GCP_BQ_MAX_BYTES is not a byte count; not computed"; return 0 ;; esac
+  if [ "${SCOUTFLO_GCP_BQ_ACCEPT_COST:-0}" != 1 ] || [ "$_bytes" -gt "$_cap" ]; then
+    echo "$_id unknown: not computed. Dry run only: the query scans $_bytes bytes, billed to ${BILLING_PROJECT} (cap $_cap). Customer-run with --maximum_bytes_billed=$_cap, or re-run with SCOUTFLO_GCP_BQ_ACCEPT_COST=1:"
+    printf '%s\n' "$_sql"; return 0
+  fi
+  bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson --maximum_bytes_billed="$_cap" "$_sql"
+}
+bq_read COST-GCP-034 \
 'SELECT project.id AS project,
         ROUND(SUM(cost) + SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)), 2) AS net, currency
    FROM `'"${BILLING_PROJECT}.${BILLING_DATASET}.${BILLING_TABLE}"'`
@@ -1066,11 +1187,35 @@ BILLING_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_project); [ -n "$BI
 # (--project_id), so it is the project needing bigquery.googleapis.com enabled plus
 # roles/bigquery.jobUser, with dataViewer on the dataset. It is resolved above from
 # this target's gcp.billing_project, falling back to its own gcp.project.
-BILLING_TABLE="$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null \
-  | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
+# Capture first: on a missing or denied dataset `bq ls` can print its error on STDOUT, and an
+# empty dataset prints nothing at all. Parse only a JSON array; anything else is unknown.
+_T=$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null) && _T=${_T:-[]} \
+  && printf '%s' "$_T" | jq -e 'type == "array"' >/dev/null 2>&1 \
+  || { echo "COST-GCP-028 unknown: bq ls denied or not found on ${BILLING_PROJECT}:${BILLING_DATASET}; not computed"; exit 0; }
+BILLING_TABLE="$(printf '%s' "$_T" | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
 [ -n "$BILLING_TABLE" ] || { echo "COST-GCP-028 reports excluded, reason: no billing export table"; exit 0; }
 # Effective unit rate = net cost / usage amount, per SKU, for two consecutive months.
-bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson \
+# Query-cost gate (section 3): a query job bills the bytes it scans to BILLING_PROJECT. Dry-run
+# first (sized, not charged); run the real query only when the operator accepted the cost for this
+# run (SCOUTFLO_GCP_BQ_ACCEPT_COST=1), and always under --maximum_bytes_billed. Otherwise print the
+# query as customer-run with its size: the figures it would give are not computed, never zero.
+bq_read() { # ID SQL
+  _id="$1"; _sql="$2"
+  _dry=$(bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --dry_run "$_sql" 2>/dev/null) \
+    || { echo "$_id unknown: dry run refused in ${BILLING_PROJECT} (no bigquery.jobs.create, or the table is not readable); not computed"; return 1; }
+  _bytes=$(printf '%s' "$_dry" | tr '\n' ' ' | sed -n 's/.*process \([0-9][0-9]*\) bytes.*/\1/p')
+  [ -n "$_bytes" ] || { echo "$_id unknown: the dry run reported no size, so the query was not run; not computed"; return 0; }
+  # On-demand billing charges at least 10 MiB per referenced table, so the default cap is that floor.
+  _cap="${SCOUTFLO_GCP_BQ_MAX_BYTES:-}"
+  if [ -z "$_cap" ]; then _cap=$_bytes; [ "$_cap" -ge 10485760 ] || _cap=10485760; fi
+  case "$_cap" in ''|*[!0-9]*) echo "$_id unknown: SCOUTFLO_GCP_BQ_MAX_BYTES is not a byte count; not computed"; return 0 ;; esac
+  if [ "${SCOUTFLO_GCP_BQ_ACCEPT_COST:-0}" != 1 ] || [ "$_bytes" -gt "$_cap" ]; then
+    echo "$_id unknown: not computed. Dry run only: the query scans $_bytes bytes, billed to ${BILLING_PROJECT} (cap $_cap). Customer-run with --maximum_bytes_billed=$_cap, or re-run with SCOUTFLO_GCP_BQ_ACCEPT_COST=1:"
+    printf '%s\n' "$_sql"; return 0
+  fi
+  bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson --maximum_bytes_billed="$_cap" "$_sql"
+}
+bq_read COST-GCP-028 \
 'WITH m AS (
   SELECT FORMAT_DATE("%Y-%m", DATE(usage_start_time)) AS mon,
          service.description AS service, sku.description AS sku, usage.unit AS unit,
@@ -1148,11 +1293,35 @@ BILLING_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_project); [ -n "$BI
 # (--project_id), so it is the project needing bigquery.googleapis.com enabled plus
 # roles/bigquery.jobUser, with dataViewer on the dataset. It is resolved above from
 # this target's gcp.billing_project, falling back to its own gcp.project.
-BILLING_TABLE="$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null \
-  | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
+# Capture first: on a missing or denied dataset `bq ls` can print its error on STDOUT, and an
+# empty dataset prints nothing at all. Parse only a JSON array; anything else is unknown.
+_T=$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null) && _T=${_T:-[]} \
+  && printf '%s' "$_T" | jq -e 'type == "array"' >/dev/null 2>&1 \
+  || { echo "COST-GCP-029 unknown: bq ls denied or not found on ${BILLING_PROJECT}:${BILLING_DATASET}; not computed"; exit 0; }
+BILLING_TABLE="$(printf '%s' "$_T" | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
 [ -n "$BILLING_TABLE" ] || { echo "COST-GCP-029 reports excluded, reason: no billing export table"; exit 0; }
 # SKUs and projects that bill THIS period and did not bill the previous one, largest first.
-bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson \
+# Query-cost gate (section 3): a query job bills the bytes it scans to BILLING_PROJECT. Dry-run
+# first (sized, not charged); run the real query only when the operator accepted the cost for this
+# run (SCOUTFLO_GCP_BQ_ACCEPT_COST=1), and always under --maximum_bytes_billed. Otherwise print the
+# query as customer-run with its size: the figures it would give are not computed, never zero.
+bq_read() { # ID SQL
+  _id="$1"; _sql="$2"
+  _dry=$(bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --dry_run "$_sql" 2>/dev/null) \
+    || { echo "$_id unknown: dry run refused in ${BILLING_PROJECT} (no bigquery.jobs.create, or the table is not readable); not computed"; return 1; }
+  _bytes=$(printf '%s' "$_dry" | tr '\n' ' ' | sed -n 's/.*process \([0-9][0-9]*\) bytes.*/\1/p')
+  [ -n "$_bytes" ] || { echo "$_id unknown: the dry run reported no size, so the query was not run; not computed"; return 0; }
+  # On-demand billing charges at least 10 MiB per referenced table, so the default cap is that floor.
+  _cap="${SCOUTFLO_GCP_BQ_MAX_BYTES:-}"
+  if [ -z "$_cap" ]; then _cap=$_bytes; [ "$_cap" -ge 10485760 ] || _cap=10485760; fi
+  case "$_cap" in ''|*[!0-9]*) echo "$_id unknown: SCOUTFLO_GCP_BQ_MAX_BYTES is not a byte count; not computed"; return 0 ;; esac
+  if [ "${SCOUTFLO_GCP_BQ_ACCEPT_COST:-0}" != 1 ] || [ "$_bytes" -gt "$_cap" ]; then
+    echo "$_id unknown: not computed. Dry run only: the query scans $_bytes bytes, billed to ${BILLING_PROJECT} (cap $_cap). Customer-run with --maximum_bytes_billed=$_cap, or re-run with SCOUTFLO_GCP_BQ_ACCEPT_COST=1:"
+    printf '%s\n' "$_sql"; return 0
+  fi
+  bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson --maximum_bytes_billed="$_cap" "$_sql"
+}
+bq_read COST-GCP-029 \
 'WITH m AS (
   SELECT FORMAT_DATE("%Y-%m", DATE(usage_start_time)) AS mon, project.id AS project,
          service.description AS service, sku.description AS sku,
@@ -1223,11 +1392,35 @@ BILLING_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_project); [ -n "$BI
 # (--project_id), so it is the project needing bigquery.googleapis.com enabled plus
 # roles/bigquery.jobUser, with dataViewer on the dataset. It is resolved above from
 # this target's gcp.billing_project, falling back to its own gcp.project.
-BILLING_TABLE="$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null \
-  | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
+# Capture first: on a missing or denied dataset `bq ls` can print its error on STDOUT, and an
+# empty dataset prints nothing at all. Parse only a JSON array; anything else is unknown.
+_T=$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null) && _T=${_T:-[]} \
+  && printf '%s' "$_T" | jq -e 'type == "array"' >/dev/null 2>&1 \
+  || { echo "COST-GCP-035..039 unknown: bq ls denied or not found on ${BILLING_PROJECT}:${BILLING_DATASET}; not computed"; exit 0; }
+BILLING_TABLE="$(printf '%s' "$_T" | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
 [ -n "$BILLING_TABLE" ] || { echo "COST-GCP-035..039 report excluded, reason: no billing export table"; exit 0; }
 # One pass, classifying every inference SKU along the five axes the checks need.
-bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson \
+# Query-cost gate (section 3): a query job bills the bytes it scans to BILLING_PROJECT. Dry-run
+# first (sized, not charged); run the real query only when the operator accepted the cost for this
+# run (SCOUTFLO_GCP_BQ_ACCEPT_COST=1), and always under --maximum_bytes_billed. Otherwise print the
+# query as customer-run with its size: the figures it would give are not computed, never zero.
+bq_read() { # ID SQL
+  _id="$1"; _sql="$2"
+  _dry=$(bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --dry_run "$_sql" 2>/dev/null) \
+    || { echo "$_id unknown: dry run refused in ${BILLING_PROJECT} (no bigquery.jobs.create, or the table is not readable); not computed"; return 1; }
+  _bytes=$(printf '%s' "$_dry" | tr '\n' ' ' | sed -n 's/.*process \([0-9][0-9]*\) bytes.*/\1/p')
+  [ -n "$_bytes" ] || { echo "$_id unknown: the dry run reported no size, so the query was not run; not computed"; return 0; }
+  # On-demand billing charges at least 10 MiB per referenced table, so the default cap is that floor.
+  _cap="${SCOUTFLO_GCP_BQ_MAX_BYTES:-}"
+  if [ -z "$_cap" ]; then _cap=$_bytes; [ "$_cap" -ge 10485760 ] || _cap=10485760; fi
+  case "$_cap" in ''|*[!0-9]*) echo "$_id unknown: SCOUTFLO_GCP_BQ_MAX_BYTES is not a byte count; not computed"; return 0 ;; esac
+  if [ "${SCOUTFLO_GCP_BQ_ACCEPT_COST:-0}" != 1 ] || [ "$_bytes" -gt "$_cap" ]; then
+    echo "$_id unknown: not computed. Dry run only: the query scans $_bytes bytes, billed to ${BILLING_PROJECT} (cap $_cap). Customer-run with --maximum_bytes_billed=$_cap, or re-run with SCOUTFLO_GCP_BQ_ACCEPT_COST=1:"
+    printf '%s\n' "$_sql"; return 0
+  fi
+  bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --format=prettyjson --maximum_bytes_billed="$_cap" "$_sql"
+}
+bq_read COST-GCP-035..039 \
 'SELECT project.id AS project, sku.description AS sku, usage.unit AS unit,
         REGEXP_CONTAINS(LOWER(sku.description), r"provisioned throughput|provisioned capacity") AS is_provisioned,
         REGEXP_CONTAINS(LOWER(sku.description), r"batch")                                        AS is_batch,
@@ -1390,7 +1583,7 @@ Expected: any non-empty output is a presence-fact finding, each line naming one 
 
 ## 12. Rendering the section
 
-Every finding here uses `area: cost-optimization`, `points_recoverable: 0`, and is **report-only**: the `recommendation` states the concrete action and the exact GCP console / `gcloud` path to take it (e.g. "apply the Recommender recommendation from the Recommendation Hub for this resource"), and the audit never resizes, stops, deletes, or purchases anything — those are the mutating verbs in section 13. It carries no `setup-*` remediation pointer, because acting on a cost recommendation (resizing or deleting live infrastructure) is materially riskier than a reliability fix and stays a human decision. Findings render under this parallel section's own heading, never in the scored Findings table.
+Every finding here uses `area: cost-optimization` and is **report-only**: the `recommendation` states the concrete action and the exact GCP console / `gcloud` path to take it (e.g. "apply the Recommender recommendation from the Recommendation Hub for this resource"), and the audit never resizes, stops, deletes, or purchases anything — those are the mutating verbs in section 13. It carries no `setup-*` remediation pointer, because acting on a cost recommendation (resizing or deleting live infrastructure) is materially riskier than a reliability fix and stays a human decision. Findings render under this parallel section's own heading, never in the scored Findings table.
 
 **Open the section with the savings-summary line**, per [report-template.md](../../../report-standard/report-template.md)'s cost/savings rule, built only from the Recommender-sourced `estimated_monthly_savings_usd` values already on the findings (USD, monthly-window figures only):
 
@@ -1530,7 +1723,7 @@ a `--dry_run` is not charged ([running queries](https://docs.cloud.google.com/bi
 So the audit prints the dry-run size, and a query that would bill is
 customer-run unless the read package lists `roles/bigquery.jobUser` on
 `BILLING_PROJECT` and the customer accepted that cost. The context queries in
-section 10 follow the same rule.
+section 10 follow the same rule through `bq_read` (section 3).
 
 Export flavours to look for:
 
@@ -1546,7 +1739,7 @@ is from the existing pricing-export docs and was not re-read this release.
 
 ### 14f. Tracker comparison and the freeze
 
-Unchanged from [cost-schema.md](../../../report-standard/cost-schema.md#tracker-comparison-tracker-comparisonjson-0260-and-later):
+Unchanged from [cost-schema.md](../../../report-standard/cost-schema.md#tracker-comparison-tracker-comparisonjson-01260-and-later):
 `tracker-comparison.json`, `check-tracker.sh` and the `revisions` freeze apply as
 written. On GCP, match a tracker row to a finding by the full resource name
 (`projects/<p>/zones/<z>/instances/<name>`, or `resource.global_name` from the
@@ -1644,7 +1837,9 @@ BILLING_DATASET=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_bq_dataset)
 BILLING_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_project); [ -n "$BILLING_PROJECT" ] || BILLING_PROJECT="$GCP_PROJECT"
 [ -n "$BILLING_DATASET" ] || { echo "COST-GCP-042: gcp target '${GCP_LABEL}' has no billing_bq_dataset; no export is configured here, so the billing area is at most partial"; exit 0; }
 # bq ls lists 50 items by default; ask for more and say so when the cap is hit.
-if T=$(bq ls --project_id="$BILLING_PROJECT" --format=json --max_results=1000 "$BILLING_DATASET" 2>/dev/null); then
+# An empty dataset makes `bq ls` print nothing (exit 0), not `[]`; an error can land on STDOUT.
+if T=$(bq ls --project_id="$BILLING_PROJECT" --format=json --max_results=1000 "$BILLING_DATASET" 2>/dev/null) && T=${T:-[]} \
+   && printf '%s' "$T" | jq -e 'type == "array"' >/dev/null 2>&1; then
   printf '%s' "$T" | jq -r 'if length >= 1000 then "COST-GCP-042: table list hit 1000 items and may be partial; an absent export below is unknown, not absent" else empty end'
   printf '%s' "$T" | jq -r '[.[].tableReference.tableId] as $t
     | "standard: \([$t[] | select(startswith("gcp_billing_export_v1_"))] | join(",") | if . == "" then "absent" else . end)",
@@ -1659,15 +1854,16 @@ if T=$(bq ls --project_id="$BILLING_PROJECT" --format=json --max_results=1000 "$
     fi
   done
 else
-  echo "COST-GCP-042 unknown: bq ls denied on ${BILLING_DATASET}; export presence not known"
+  echo "COST-GCP-042 unknown: bq ls denied or not found on ${BILLING_DATASET}; export presence not known"
 fi
 # FOCUS lives in its own immutable dataset in the project chosen at setup.
-if D=$(bq ls --project_id="$BILLING_PROJECT" --format=json --max_results=1000 2>/dev/null); then
+if D=$(bq ls --project_id="$BILLING_PROJECT" --format=json --max_results=1000 2>/dev/null) && D=${D:-[]} \
+   && printf '%s' "$D" | jq -e 'type == "array"' >/dev/null 2>&1; then
   printf '%s' "$D" | jq -r 'length as $n | [.[].datasetReference.datasetId | select(startswith("gcp_billing_immutable_"))]
     | if length == 0 and $n >= 1000 then "focus: unknown (dataset list hit 1000 items and may be partial)"
       elif length == 0 then "focus: absent in this project (it may sit in another FinOps project; ask)" else "focus dataset(s): \(join(","))" end'
 else
-  echo "COST-GCP-042 unknown: dataset list denied in ${BILLING_PROJECT}"
+  echo "COST-GCP-042 unknown: dataset list denied or not found in ${BILLING_PROJECT}"
 fi
 ```
 
@@ -1699,8 +1895,12 @@ GCP_LABEL=$(sh "$TT" "$CFG" gcp label "$GCP_IDX"); GCP_PROJECT=$(sh "$TT" "$CFG"
 BILLING_DATASET=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_bq_dataset)
 BILLING_PROJECT=$(sh "$TT" "$CFG" gcp get "$GCP_IDX" billing_project); [ -n "$BILLING_PROJECT" ] || BILLING_PROJECT="$GCP_PROJECT"
 [ -n "$BILLING_DATASET" ] || { echo "COST-GCP-043: no billing_bq_dataset; observed_monthly_spend is null with this reason"; exit 0; }
-BILLING_TABLE="$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null \
-  | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
+# Capture first: on a missing or denied dataset `bq ls` can print its error on STDOUT, and an
+# empty dataset prints nothing at all. Parse only a JSON array; anything else is unknown.
+_T=$(bq ls --project_id="$BILLING_PROJECT" --format=json "$BILLING_DATASET" 2>/dev/null) && _T=${_T:-[]} \
+  && printf '%s' "$_T" | jq -e 'type == "array"' >/dev/null 2>&1 \
+  || { echo "COST-GCP-043 unknown: bq ls denied or not found on ${BILLING_PROJECT}:${BILLING_DATASET}; not computed"; exit 0; }
+BILLING_TABLE="$(printf '%s' "$_T" | jq -r '[.[].tableReference.tableId] | (map(select(startswith("gcp_billing_export_resource_v1_"))) + map(select(startswith("gcp_billing_export_v1_")))) | .[0] // empty')"
 [ -n "$BILLING_TABLE" ] || { echo "COST-GCP-043 unknown: no gcp_billing_export_* table readable in ${BILLING_DATASET}"; exit 0; }
 # --dry_run: validated and sized, not executed, not charged.
 bq query --project_id="$BILLING_PROJECT" --use_legacy_sql=false --dry_run \

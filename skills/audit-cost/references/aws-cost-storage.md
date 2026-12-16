@@ -314,11 +314,13 @@ MAX_ITEMS="20000"   # bound per bucket; a larger bucket gets a lower bound and a
 if B=$(rd COST-AWS-045 aws_cli s3api list-buckets); then
   printf '%s' "$B" | jq -r '.Buckets[]?.Name' | while IFS= read -r b; do
     if G=$(rd COST-AWS-045 aws_cli s3api get-bucket-versioning --bucket "$b"); then ver=$(printf '%s' "$G" | jq -r '.Status // "Off"'); else ver="unknown"; fi
-    # A bucket with no lifecycle answers with an error, and so does a denied read; the CLI cannot tell them apart, so both are none-or-unreadable.
-    if lc=$(aws_cli s3api get-bucket-lifecycle-configuration --bucket "$b" --output json 2>/dev/null); then
-      nve=$(printf '%s' "$lc" | jq '[.Rules[]? | select(.Status == "Enabled" and .NoncurrentVersionExpiration)] | length')
-      mpu=$(printf '%s' "$lc" | jq '[.Rules[]? | select(.Status == "Enabled" and .AbortIncompleteMultipartUpload)] | length')
-    else nve="none-or-unreadable"; mpu="none-or-unreadable"; fi
+    # Only the S3 error code NoSuchLifecycleConfiguration means "no rules" (the same method as
+    # COST-AWS-021 in aws-cost.md). Any other failure (AccessDenied, redirect, throttle) is unknown.
+    if lc=$(aws_cli s3api get-bucket-lifecycle-configuration --bucket "$b" --output json 2>&1 </dev/null); then
+      nve=$(printf '%s' "$lc" | jq '[.Rules[]? | select(.Status == "Enabled" and .NoncurrentVersionExpiration)] | length' 2>/dev/null || echo unknown)
+      mpu=$(printf '%s' "$lc" | jq '[.Rules[]? | select(.Status == "Enabled" and .AbortIncompleteMultipartUpload)] | length' 2>/dev/null || echo unknown)
+    elif printf '%s' "$lc" | grep -q '(NoSuchLifecycleConfiguration)'; then nve=0; mpu=0
+    else nve="unknown"; mpu="unknown"; fi
     old="not read"
     if [ "$ver" = "Enabled" ] || [ "$ver" = "Suspended" ]; then
       if V=$(rd COST-AWS-045 aws_cli s3api list-object-versions --bucket "$b" --max-items "$MAX_ITEMS"); then
@@ -332,10 +334,10 @@ if B=$(rd COST-AWS-045 aws_cli s3api list-buckets); then
 fi
 ```
 
-A bucket with no lifecycle configuration and a denied lifecycle read both return
-an error, so the block prints `none-or-unreadable` rather than guessing. When the
-other reads on that bucket succeeded, ask the bucket owner to confirm in the
-console before reporting "no rules".
+A bucket with no lifecycle configuration answers with the S3 error code
+`NoSuchLifecycleConfiguration`; the block reads that code (as COST-AWS-021 in
+[aws-cost.md](aws-cost.md) does) and reports `0` rules. Any other failure, such as
+`AccessDenied`, prints `unknown` for that bucket, never "no rules".
 
 **Expected and what it means.**
 

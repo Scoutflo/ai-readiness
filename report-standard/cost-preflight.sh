@@ -95,12 +95,14 @@ trap 'rm -rf "$TMP"; exit 130' INT TERM
 
 # Every call: explicit --region, --profile when one is configured (empty means
 # the default credential chain, as in aws-cost.md section 2), short timeouts.
+CONNECT_T="${AWS_CONNECT_TIMEOUT:-5}"  # seconds; example, tune to your network latency
+READ_T="${AWS_READ_TIMEOUT:-20}"       # seconds; example, tune to your network latency
 aws_at() {
   _r="$1"; shift
   if [ -n "$PROFILE" ]; then
-    aws --profile "$PROFILE" --region "$_r" --output json --cli-connect-timeout 5 --cli-read-timeout 20 "$@"
+    aws --profile "$PROFILE" --region "$_r" --output json --cli-connect-timeout "$CONNECT_T" --cli-read-timeout "$READ_T" "$@"
   else
-    aws --region "$_r" --output json --cli-connect-timeout 5 --cli-read-timeout 20 "$@"
+    aws --region "$_r" --output json --cli-connect-timeout "$CONNECT_T" --cli-read-timeout "$READ_T" "$@"
   fi
 }
 
@@ -134,11 +136,11 @@ probe() {
       co-enroll)
         _st=$(jq -r '.status // empty' "$TMP/out" 2>/dev/null || true)
         if [ "$_st" = Active ]; then record "$_chk" PASS - "$_reg" "$_act" "$_blk" "-"
-        elif [ -n "$_st" ]; then record "$_chk" NOT-ENROLLED "status=$_st" "$_reg" "$_act" "$_blk" "the customer opts in to Compute Optimizer (free); first recommendations take a day or more"
+        elif [ -n "$_st" ]; then record "$_chk" NOT-ENROLLED "status=$_st" "$_reg" "$_act" "$_blk" "opt in to Compute Optimizer (free); first recommendations take a day or more"
         else record "$_chk" ERROR "unparsed" "$_reg" "$_act" "$_blk" "the call succeeded but returned no status; re-run by hand: aws $_show"; fi ;;
       coh-enroll)
         if jq -e '[.items[]?.status] | index("Active")' "$TMP/out" >/dev/null 2>&1; then record "$_chk" PASS - "$_reg" "$_act" "$_blk" "-"
-        elif jq -e '.items | type == "array"' "$TMP/out" >/dev/null 2>&1; then record "$_chk" NOT-ENROLLED "not-active" "$_reg" "$_act" "$_blk" "the customer enrolls in Cost Optimization Hub (free); recommendations take a day or more"
+        elif jq -e '.items | type == "array"' "$TMP/out" >/dev/null 2>&1; then record "$_chk" NOT-ENROLLED "not-active" "$_reg" "$_act" "$_blk" "enroll in Cost Optimization Hub (free); recommendations take a day or more"
         else record "$_chk" ERROR "unparsed" "$_reg" "$_act" "$_blk" "the call succeeded but returned no items; re-run by hand: aws $_show"; fi ;;
       *) record "$_chk" PASS - "$_reg" "$_act" "$_blk" "-" ;;
     esac
@@ -147,12 +149,21 @@ probe() {
   _code=$(err_code "$TMP/err")
   case "$_code" in
     AccessDenied|AccessDeniedException|UnauthorizedOperation|UnauthorizedException|AuthorizationError|Forbidden)
+      # AWS answers ListRecommendations with AccessDeniedException on an account
+      # that is not enrolled. The enrollment row of this run decides, not the prose.
+      _coh_enr=""
+      [ "$_chk" != cost-optimization-hub-recs ] || _coh_enr=$(awk -F'\t' '$1 == "cost-optimization-hub-enrollment" { print $2 }' "$TMP/rows" | tail -1)
       case "$_chk" in
+        cost-optimization-hub-recs) if [ "$_coh_enr" = NOT-ENROLLED ]; then
+            record "$_chk" NOT-ENROLLED "$_code" "$_reg" "$_act" "$_blk" "enroll in Cost Optimization Hub first; recommendations take a day or more"
+          else
+            record "$_chk" DENIED "$_code" "$_reg" "$_act" "$_blk" "grant $_act (the read package, aws-cost.md section 20); until then these checks are excluded"
+          fi ;;
         ce-*) record "$_chk" DENIED "$_code" "$_reg" "$_act" "$_blk" "grant $_act (the read package, aws-cost.md section 20), or Cost Explorer is not enabled for this account yet; until then these checks are excluded" ;;
         *) record "$_chk" DENIED "$_code" "$_reg" "$_act" "$_blk" "grant $_act (the read package, aws-cost.md section 20); until then these checks are excluded" ;;
       esac ;;
     OptInRequiredException)
-      record "$_chk" NOT-ENROLLED "$_code" "$_reg" "$_act" "$_blk" "the customer opts in to Compute Optimizer (free); first recommendations take a day or more" ;;
+      record "$_chk" NOT-ENROLLED "$_code" "$_reg" "$_act" "$_blk" "opt in to Compute Optimizer (free); first recommendations take a day or more" ;;
     SubscriptionRequiredException)
       record "$_chk" NEEDS-SUPPORT-PLAN "$_code" "$_reg" "$_act" "$_blk" "the Support API needs a Business Support+, Enterprise or Unified Operations plan; these checks stay excluded" ;;
     AWSOrganizationsNotInUseException)
@@ -214,11 +225,14 @@ run_probes() {
   probe data-exports global plain "bcm-data-exports:ListExports" "CUR 2.0 / FOCUS export reads" -- \
     bcm-data-exports list-exports --max-results 1
   probe cur-definitions global plain "cur:DescribeReportDefinitions" "legacy CUR export reads" -- \
-    cur describe-report-definitions --max-results 1
+    cur describe-report-definitions --max-results 5
   probe cloudwatch-metrics home plain "cloudwatch:GetMetricStatistics" \
     "COST-AWS-018,024,036-038,042,047" -- \
     cloudwatch get-metric-statistics --namespace AWS/EC2 --metric-name CPUUtilization \
       --start-time "${D2}T00:00:00Z" --end-time "${D1}T00:00:00Z" --period 86400 --statistics Average
+  probe cloudwatch-metric-data home plain "cloudwatch:GetMetricData" "COST-AWS-052" -- \
+    cloudwatch get-metric-data --start-time "${D2}T00:00:00Z" --end-time "${D1}T00:00:00Z" \
+      --metric-data-queries '[{"Id":"m1","MetricStat":{"Metric":{"Namespace":"AWS/Logs","MetricName":"IncomingBytes"},"Period":86400,"Stat":"Sum"}}]'
   probe log-groups home plain "logs:DescribeLogGroups" "COST-AWS-052" -- \
     logs describe-log-groups --limit 1
   probe ec2-instances home plain "ec2:DescribeInstances" "COST-AWS-019,023,037,040,050" -- \
@@ -262,7 +276,7 @@ if [ "$ID_OK" -eq 1 ]; then
 else
   for _c in ce-cost-and-usage ce-commitments ce-anomalies ce-cost-tags savings-plans compute-optimizer-enrollment \
             compute-optimizer-recs cost-optimization-hub-enrollment cost-optimization-hub-recs trusted-advisor \
-            organizations budgets price-list data-exports cur-definitions cloudwatch-metrics log-groups ec2-instances \
+            organizations budgets price-list data-exports cur-definitions cloudwatch-metrics cloudwatch-metric-data log-groups ec2-instances \
             ec2-volumes eks-clusters rds-instances tagged-resources s3-buckets s3-versions s3-multipart; do
     record "$_c" NOT-RUN - "$REGION" "-" "-" "identity check failed: $ID_WHY; no cost read was made"
   done

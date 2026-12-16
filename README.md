@@ -103,6 +103,12 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
+**0.1.262** keeps a savings ledger: every recommendation's promised range, what was done,
+what a live read verified and what the bill shows since, re-run monthly by
+`/scoutflo:schedule-audits`. It also fixes defects found running the cost checks against real
+AWS and GCP accounts, makes GCP billing-export queries dry-run unless you accept their cost,
+and lists what changed since your last run.
+
 **0.1.261** checks the cost audit's AWS access once up front (a PASS/DENIED matrix in the
 workbook), prefers your CUR 2.0 or FOCUS export when you have one, brings the same deep
 method to GCP, Azure and Kubernetes, and designs the promised-against-realised ledger.
