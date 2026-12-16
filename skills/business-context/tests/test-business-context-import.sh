@@ -127,6 +127,38 @@ run bc_import_file "$TASK_TMP/typos.md" --confirm-replace > "$TASK_TMP/out" 2> "
 grep -q 'dropped 1 resource_intent and 1 unit_metrics' "$TASK_TMP/err" || fail 'mistyped declarations disappeared without diagnostics'
 jq -e '.resource_intent==[] and .unit_metrics==[]' "$TASK_HOME/.scoutflo/business_context.json" >/dev/null || fail 'mistyped declarations took effect'
 
+echo 'Test 7b: a declaration keeps its owner, and an older entry without one stays valid'
+cp "$TASK_TMP/replacement.md" "$TASK_TMP/owner.md"
+cat >> "$TASK_TMP/owner.md" <<'MD'
+## Resource Intent
+```yaml
+resource_intent:
+  - cluster: standby-east
+    intent: standby
+    why: warm standby for the primary region
+    owner: platform lead  # who decided
+    review_by: 2027-01-01
+  - namespace: archive
+    intent: backup
+    why: backup target, declared before owners were recorded
+  - workload: batch-reserve
+    intent: pre-scaled
+    why: sized ahead of the quarter-end run
+    owner: <who decided>
+```
+MD
+run bc_import_file "$TASK_TMP/owner.md" --confirm-replace > "$TASK_TMP/out" 2> "$TASK_TMP/err" || fail 'owner-bearing document could not be imported'
+J="$TASK_HOME/.scoutflo/business_context.json"
+[ "$(jq '.resource_intent | length' "$J")" -eq 3 ] || fail "expected 3 declarations, got $(jq -c '.resource_intent' "$J")"
+jq -e '.resource_intent[] | select(.match=="standby-east" and .owner=="platform lead" and .review_by=="2027-01-01")' "$J" >/dev/null \
+  || fail "the owner was not kept: $(jq -c '.resource_intent' "$J")"
+jq -e '.resource_intent[] | select(.match=="archive" and .intent=="backup" and .owner=="" and .review_by=="")' "$J" >/dev/null \
+  || fail "an entry without an owner was dropped or changed: $(jq -c '.resource_intent' "$J")"
+! grep -q 'dropped' "$TASK_TMP/err" || fail 'an owner-less older entry was reported as dropped'
+jq -e '.resource_intent[] | select(.match=="batch-reserve" and .intent=="pre-scaled" and .owner=="")' "$J" >/dev/null \
+  || fail "a <placeholder> owner was kept as a name: $(jq -c '.resource_intent' "$J")"
+grep -q 'blanked 1 resource_intent owner' "$TASK_TMP/err" || fail 'a <placeholder> owner was blanked without a warning'
+
 echo 'Test 8: every published bash block runs in a fresh shell with explicit fixture inputs'
 mkdir "$TASK_TMP/blocks"
 awk -v out="$TASK_TMP/blocks" '

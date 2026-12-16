@@ -96,7 +96,7 @@ Schema identifier: `scoutflo-cost/v1`.
 | `providers_covered` | array | yes | Provider slugs whose cost checks actually ran this run |
 | `providers_excluded` | array | **yes** | Each `{provider, reason}`, both non-empty — a configured provider whose cost section was excluded (missing scope, `cost_checks:false`, unreachable). Use `[]` when nothing was excluded. Never silently dropped: `check-cost.sh` enforces the field's presence, that every entry names a reason, that no provider appears in both this and `providers_covered`, and that **a run with no provider-native dollar at all names at least one exclusion** — otherwise "could not look" renders identically to "nothing to save" |
 | `summary` | object | yes | Savings roll-up; see below |
-| `findings` | array | yes | Opportunity objects, ranked: native-figure findings by descending `estimated_monthly_savings_usd` first, then presence facts |
+| `findings` | array | yes | Opportunity objects, ranked: native-figure findings by descending `estimated_monthly_savings_usd` first, then indicative-figure findings by descending `indicative_monthly_usd`, then presence facts. Equal figures may appear in either order. `check-cost.sh` enforces native-first on every version and the full order from 0.1.263 |
 
 ## `summary` object
 
@@ -105,8 +105,8 @@ Schema identifier: `scoutflo-cost/v1`.
 | `opportunities_total` | integer | Count of all findings |
 | `opportunities_with_native_figure` | integer | Findings carrying a provider-native `estimated_monthly_savings_usd` |
 | `presence_fact_opportunities` | integer | Findings with no dollar figure (presence facts) |
-| `monthly_savings_identified_usd` | number | Sum of **only** the provider-native `estimated_monthly_savings_usd` values. Never includes a recomputed or presence-fact number |
-| `annual_savings_identified_usd` | number | `monthly_savings_identified_usd * 12`, labelled an estimate |
+| `monthly_savings_identified_usd` | number | Sum of **only** the provider-native `estimated_monthly_savings_usd` values. Never includes a recomputed or presence-fact number. Required and numeric (`0` when nothing is priced); compared to the rows to the cent |
+| `annual_savings_identified_usd` | number | `monthly_savings_identified_usd * 12`, labelled an estimate. Required and numeric |
 | `largest_single_lever` | object\|null | `{id, monthly_usd, title}` of the highest native-figure finding, or null if none |
 | `indicative_monthly_usd` | number | Sum of the non-null `indicative_monthly_usd` values, reported **separately** and never added to `monthly_savings_identified_usd`. `0` when none |
 | `observed_monthly_spend` | object\|null | `{amount, currency, period, source}` — actual spend for the audited scope, from the billing export. The **denominator**: without it a savings figure has no scale |
@@ -157,7 +157,7 @@ story when many opportunities have no number.
 | --- | --- | --- | --- |
 | `id` | string | yes | `COST-<PROV>-NNN`, stable, never reused |
 | `title` | string | yes | One line naming the opportunity, no secrets |
-| `provider` | string | yes | Provider slug (`aws`, `gcp`, `kubernetes`, `datadog`, `digitalocean`, `signoz`, `newrelic`) |
+| `provider` | string | yes | Provider slug, one per cost lane: `aws`, `azure`, `gcp`, `kubernetes`, `datadog`, `digitalocean`, `signoz`, `newrelic` |
 | `area` | string | yes | Always `cost-optimization` |
 | `signal` | string | yes | Kebab-case class: `rightsizing`, `commitment-coverage`, `idle-resource`, `unattached-storage`, `snapshot-sprawl`, `over-provisioned-requests`, `metric-cardinality`, `log-volume`, etc. |
 | `status` | string | yes | `validated-live`, `configured`, or `blocked` (same vocabulary as the scored schema) |
@@ -173,6 +173,9 @@ story when many opportunities have no number.
 | `indicative_source` | string\|null | no | **Required whenever `indicative_monthly_usd` is non-null**: the SKU and published price basis used, plus the single priced step it describes (e.g. `one tier down`, `one storage-class transition`, `premium-minus-standard rate delta`). Without it the figure is an unsourced guess and the validator rejects it |
 | `assessable` | boolean | no | `false` when the resource **bills but could not be assessed** this run (unreachable cluster, denied scope). Its spend still appears in the context tables, so saying so is what stops billed-but-unchecked spend reading as healthy |
 | `deduplicated` | boolean | no | True when correlation.json shows this overlaps a prior audit's cost finding |
+| `intent` | object\|null | no | From 0.1.263, set when a declared `resource_intent` entry matches the row: `{reason, why, owner, review_by, applied, priced}`. `reason` is the declared intent (`standby`, `dr`, `backup`, `pre-scaled`, `accepted-tradeoff`); `owner` and `review_by` (`YYYY-MM-DD`) are `null` or `""` when not declared (the business-context projection writes `""`; both mean the same), and any other type (e.g. `false`) is rejected. `review_by` is the owner's calendar date compared with the UTC `run_date`, so near midnight a declaration may apply up to one day longer; `applied` is `true` while the declaration is in force (`review_by` null or on or after `run_date`) and `false` once it has expired; `priced` is `false` only when the row has no figure even without the declaration. `check-cost.sh` fails an applied declaration past its date or carrying any figure (`estimated_monthly_savings_usd`, `indicative_monthly_usd`, `savings_range`), a non-applied one that has not expired, an expired priced one with no `savings_range`, and an expired priced one whose `savings_range.rule` is `single-figure` or `midpoint` but which carries neither `estimated_monthly_savings_usd` nor `indicative_monthly_usd`. Older files are not judged |
+| `service` | string\|null | no, any version | The owning service's `name` from the customer's `topology-export.json`, set by `cost-topology-names.sh` only when every `resource_ids` entry exactly matches a resource that one service owns there. `null` when no export entry matches, only part matches, or the resource is shared. Never filled from a name pattern or tag. Absent when no export existed |
+| `service_source` | string\|null | no, any version | `topology` when `service` was matched; `topology-ambiguous` when the resources belong to two or more services (then `service_candidates` lists them, sorted); `null` otherwise |
 
 `resource_ids` is the stable key for the savings ledger: the ledger joins a
 finding id with its sorted resource IDs to follow one promised saving from run

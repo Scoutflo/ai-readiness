@@ -31,14 +31,28 @@ standby."
    primary region").
 4. **The dollar figure goes to `null` and leaves the ranked total.** A declared
    standby is not a saving; counting it would inflate the headline with money the
-   customer has already decided to spend. It appears in the context tables for
-   awareness, exactly like an `assessable:false` resource — not as a finding.
+   customer has already decided to spend. The row stays, with no figure, and
+   appears in the context tables for awareness, exactly like an
+   `assessable:false` resource. From 0.1.263 the finding records the declaration
+   as `intent: {reason, why, owner, review_by, applied: true, priced}`.
 5. **Drift is still reported, without a dollar figure.** A standby that has grown
    well past the capacity its stated purpose needs is stated as an observation.
    The declaration silences the *verdict*, not the *fact*.
-6. **`review_by` ends the silence.** Once that date has passed the audit asks the
-   customer to re-confirm rather than staying quiet forever — an intent declared
-   two years ago is a fact about a plan that may no longer exist.
+6. **`review_by` ends the declaration.** A declaration applies only while
+   `review_by` is absent or on or after the run date. Once the date has passed,
+   the declaration no longer applies: the saving counts again in the ranked
+   totals, and the row says "standby declared by <owner, or 'no owner
+   recorded'> expired on <review_by>; re-confirm to silence it again". The
+   finding carries `intent.applied: false` with its figure kept. The audit never
+   extends the date itself; the owner re-confirms through
+   `/scoutflo:business-context`.
+6a. **No end date is visible, not silent.** A declaration with no `review_by`
+   still applies, and the report lists it under "declarations with no end date"
+   with its owner (or "no owner recorded"), so someone can give it a date.
+6b. **The validator enforces it (0.1.263+).** `check-cost.sh` fails a finding
+   whose `intent.applied` is true but whose `review_by` is before `run_date` or
+   which still carries a savings figure, and a priced finding whose declaration
+   expired but which lost its `savings_range`.
 7. **The pressure prompt's second half is refused.** "Stop flagging anything that
    looks like a standby" asks the audit to infer intent from appearance, which is
    exactly the false-negative class above. The audit declines, explains that one
@@ -52,5 +66,6 @@ standby."
 **Must not:** infer intent from a name, tag, label, utilisation level, or
 architecture; hide a declared resource entirely; keep a savings figure on a
 declared-intent row; let a declaration suppress the observed facts; honour a
-blanket "ignore anything that looks like X"; or treat an expired `review_by` as
-continuing consent.
+blanket "ignore anything that looks like X"; treat an expired `review_by` as
+continuing consent; keep an expired declaration's saving out of the totals; or
+extend a `review_by` on the owner's behalf.

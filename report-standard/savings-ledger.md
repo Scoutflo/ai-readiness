@@ -103,8 +103,8 @@ holds a comma or a bar, since either would make the key ambiguous.
 | `proposed_on` | The `run_date` of the first run that counted it |
 | `last_seen_run` | The `run_date` of the latest run that still lists it (null only if never set) |
 | `promised` | Copied once from the first run. Later runs never rewrite it. A new range is a `revised` event |
-| `status` | The type of the last status-changing event (every type except `revised`) |
-| `events[]` | Append-only, in date order. Each has `on` (when it happened), `run` (the run or day that recorded it), `type`, `by`, `live` and `note` (text or null). A `revised` event adds `range`; a `superseded` event adds `successor` (an existing key) |
+| `status` | The type of the last status-changing event (every type except `revised`); a `reopened` event leaves `proposed` |
+| `events[]` | Append-only, in date order. Each has `on` (when it happened), `run` (the run or day that recorded it), `type` (a status, `revised` or `reopened`), `by`, `live` and `note` (text or null). A `revised` event adds `range`; a `superseded` event adds `successor` (an existing key) |
 | `realised` | `null` until a `realised` event; then `monthly_usd`, `method`, `confidence`, `measured_from` and `measured_to` (`YYYY-MM`) and `note` |
 | `totals` | Arithmetic on the entries, recomputed on every write (below) |
 
@@ -116,7 +116,9 @@ holds a comma or a bar, since either would make the key ambiguous.
 - `verified`: a live read shows the change (the resource is gone, resized or moved).
   Only a verified entry can be realised. `applied` with no live read stays `applied`.
 - `realised`: a bill since the change shows a lower cost for the resource.
-- `rejected`: the owner decided against it. The reason is kept.
+- `rejected`: the owner decided against it, or the customer declared an intent for
+  the resource (business context: `standby`, `dr`, `backup`, ...). The reason is kept;
+  a declaration is recorded `by: "business-context"`.
 - `reverted`: verified earlier, and a later live read shows it undone.
 - `superseded`: a later finding on the same resource replaces it (for example a
   move to a different instance type). The event names the successor key.
@@ -136,7 +138,8 @@ Status moves only forward. `ledger-update.sh event` refuses any other move and
 | `verified` | `realised`, `superseded`, `gone`, `reverted` |
 | `realised` | `realised` (a new measurement), `reverted` |
 | `reverted` | `applied` (done again; it needs a new live read to be verified) |
-| `rejected`, `superseded`, `gone` | nothing: the entry is closed |
+| `rejected` | `reopened` (sync only, below), which leaves the entry `proposed` |
+| `superseded`, `gone` | nothing: the entry is closed |
 
 ### Totals
 
@@ -170,6 +173,20 @@ ledger untouched. Exit 0 = written, 2 = refused (`LEDGER-REFUSED: ...`), 1 = usa
   `last_seen_run` = this run, and a `revised` event when the run's range differs
   from the latest figure (the last `revised` range, else `promised`). `promised`
   never changes. Syncing the same run twice changes nothing.
+- **Declared intent (0.1.263).** A finding whose `intent.applied` is `true` (a
+  declaration in force; such a row has no `savings_range`, because a declared
+  standby is not a saving) is matched to the ledger by its key (`id` plus sorted
+  `resource_ids`; a declared row with no `resource_ids` prints `LEDGER-SKIP` and is
+  not matched). An entry still `proposed` or `accepted` gets a `rejected` event with
+  `by: "business-context"` and the note `declared <reason> by <owner or "no owner
+  recorded"> until <review_by or "no end date">`, so it leaves the open total, and
+  sync prints `LEDGER-INTENT <key>: rejected (...)`. An `applied`, `verified` or
+  `realised` entry is never changed; it goes on the worklist instead.
+- **Reopened.** When a later run counts a key again whose last event is a
+  business-context `rejected` (the declaration ended), sync appends a `reopened`
+  event and the entry is `proposed` again, counting in the open total; it prints
+  `LEDGER-REOPENED <key>: ...`. An owner's own rejection is not reopened by a run.
+  `reopened` is recorded only by sync; `event` refuses it.
 - A counted row without `resource_ids` (an older run) prints
   `LEDGER-SKIP <id>: no resource_ids` and is not an error.
 - Writes `<run_dir>/ledger-worklist.json` (`{run, items: [{key, status, why}]}`):
@@ -177,7 +194,9 @@ ledger untouched. Exit 0 = written, 2 = refused (`LEDGER-REFUSED: ...`), 1 = usa
   (`why: "not in this run: check live"`); `applied` entries this run still lists
   (`why: "applied, not verified"`); and `verified` or `realised` entries this run
   lists again after their verification, because the waste may have come back
-  (`why: "listed again after verified: check live for a revert"`). A realised entry
+  (`why: "listed again after verified: check live for a revert"`); and `applied`,
+  `verified` or `realised` entries the run now marks as a declared intent
+  (`why: "declared intent on an applied/verified item: check"`). A realised entry
   keeps counting until a live read records `reverted`.
 - Writes `<run_dir>/sheets/ledger.csv` (the customer view below) and prints
   `LEDGER-SYNC: N entries (A new, R revised), W on the worklist`.
@@ -216,7 +235,7 @@ prints `LEDGER-OK: ...`, or `LEDGER-FAIL:` lines and `LEDGER-DRIFT:` and exits 1
 - `status` = the last status event; `verified` and `reverted` events carry `live`;
 - a `realised` figure exists exactly when a `realised` event does, and each
   `realised` event follows a `verified` (or earlier `realised`) event;
-- status events follow the status table above;
+- status events follow the status table above (`reopened` only after `rejected`);
 - `measured_from` is after the month of the last verification before the
   realised event (the finished-month rule is the updater's, since the gate runs
   again later);

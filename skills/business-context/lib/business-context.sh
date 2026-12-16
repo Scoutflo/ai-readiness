@@ -247,9 +247,9 @@ bc_derive_json() (
       { line=$0; sub(/\r$/,"",line); gsub(/\t/," ",line); sub(/^[[:space:]]+/,"",line) }
       line ~ /^#/ {next}                                  # defence-in-depth; see the note above
       line ~ /^-[[:space:]]/ {
-        if (entry) print mk "\t" mv "\t" it "\t" wy "\t" rb
+        if (entry) print mk "\t" mv "\t" it "\t" wy "\t" rb "\t" ow
         entry=1
-        mk="";mv="";it="";wy="";rb=""
+        mk="";mv="";it="";wy="";rb="";ow=""
         sub(/^-[[:space:]]*/,"",line)
       }
       {
@@ -260,9 +260,10 @@ bc_derive_json() (
         if (k=="intent") it=v
         else if (k=="why") wy=v
         else if (k=="review_by") rb=v
+        else if (k=="owner") ow=v
         else if (k=="cluster"||k=="namespace"||k=="workload"||k=="instance_id"||k=="resource_name") { mk=k; mv=v }
       }
-      END{ if (entry) print mk "\t" mv "\t" it "\t" wy "\t" rb }
+      END{ if (entry) print mk "\t" mv "\t" it "\t" wy "\t" rb "\t" ow }
       # --- YAML scalar readers, shared by both parsers below ---------------------
       # A quoted scalar ends at its FIRST closing quote. Ending at the LAST one
       # (match(/"[^"]*$/)) let a trailing comment that itself contains a quote
@@ -286,11 +287,15 @@ bc_derive_json() (
     ' "$SSOT_MD")"
   rintent="$(printf '%s\n' "$_ri_raw" \
     | jq -R -s 'split("\n") | map(select(length>0) | split("\t"))
-                | map({match_kind:.[0], match:.[1], intent:.[2], why:.[3], review_by:.[4]})
+                | map({match_kind:.[0], match:.[1], intent:.[2], why:.[3], review_by:.[4], owner:(.[5] // "")})
                 | map(.match = ((.match // "") | sub("^\\s+";"") | sub("\\s+$";"")))
                 | map(select(((.match // "")|length>0) and ((.match // "")|test("^<|^\\[")|not))
                       | (.intent |= ascii_downcase) | select(.intent | IN("standby","dr","backup","pre-scaled","accepted-tradeoff")))' 2>/dev/null || echo '[]')"
   [ -n "$rintent" ] || rintent='[]'
+  # An owner still holding the template's `<placeholder>` names nobody: blank it
+  # (the declaration itself stays in force) and say so below, like a dropped entry.
+  _ri_owner_ph="$(printf '%s' "$rintent" | jq '[.[] | select((.owner // "") | test("^\\s*[<\\[]"))] | length')" || return 1
+  rintent="$(printf '%s' "$rintent" | jq 'map(.owner |= (if (. // "") | test("^\\s*[<\\[]") then "" else . end))')" || return 1
 
   # Declared unit of delivered value: the `unit_metrics:` YAML list under
   # "## Unit of Delivered Value".
@@ -387,6 +392,9 @@ bc_derive_json() (
   _um_kept="$(printf '%s' "$umetrics" | jq 'length')"
   _ri_drop=$(( _ri_seen - _ri_kept )); [ "$_ri_drop" -ge 0 ] || _ri_drop=0
   _um_drop=$(( _um_seen - _um_kept )); [ "$_um_drop" -ge 0 ] || _um_drop=0
+  if [ "$_ri_owner_ph" -gt 0 ]; then
+    echo "[derived] WARNING: blanked ${_ri_owner_ph} resource_intent owner(s) still holding a <placeholder>. Those declarations apply with no owner recorded; name who decided in ${SSOT_MD} and re-run." >&2
+  fi
   if [ "$_ri_drop" -gt 0 ] || [ "$_um_drop" -gt 0 ]; then
     echo "[derived] WARNING: dropped ${_ri_drop} resource_intent and ${_um_drop} unit_metrics entr(ies) — a missing or unrecognized match/name key, an unfilled <placeholder>, an intent outside standby|dr|backup|pre-scaled|accepted-tradeoff, a source outside prometheus|victoriametrics|thanos|cloud-monitoring, or a YAML block scalar (query: > / |) which cannot be executed as a query. Those declarations are NOT in effect; fix them in ${SSOT_MD} and re-run." >&2
   fi

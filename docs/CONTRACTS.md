@@ -345,6 +345,10 @@ forward routing from upstream policy references.
   (`mermaid-topo` blast-radius graph, `topology-inventory` per-environment
   server/datastore inventory, `mermaid-mesh` typed/directional service map) — the
   render modes are read-only over the export and never write back to it.
+  `audit-cost` (`report-standard/cost-topology-names.sh`, v0.1.263): exact
+  `resource_ids` → service-owned resource match sets the optional finding fields
+  `service`/`service_source`; a resource two services own is `topology-ambiguous`,
+  never guessed; fail-soft. Guard: `tests/test-cost-topology-names.sh`.
 - **Invariants:** edge semantics are fixed — `DEPLOYED_AS`/`PART_OF`/`ROUTES_TO`
   are **identity** edges (never a candidate cause); `CALLS`/`ServiceEntry` are
   **dependency** edges; the Cloud-Mode connections (`STORES_DATA_IN`/`CACHES_IN`/
@@ -1149,8 +1153,12 @@ PR; the live smoke against a real estate is a hard merge gate (`AGENTS.md`).
   `target-gone`, `by-design`, `covered-elsewhere` — plus a `reason` stating the
   *evidence*, not the conclusion.
 - **Producer → consumer:** every scored `audit-*` emits the row; the
-  business-context SSOT projection (`resource_intent`) is the only admissible
-  source for `by-design`; `check-findings.sh` validates it; the report renderer
+  business-context SSOT projection (`resource_intent`, entries `{match_kind, match,
+  intent, why, review_by, owner}`, `owner` optional, `""` when absent or a placeholder) is the only admissible
+  source for `by-design`, and only while `review_by` is empty or on or after the
+  run date (v0.1.263); `audit-cost` records the match as a finding's
+  `intent {reason, why, owner, review_by, applied, priced}`, guarded by
+  check-cost.sh §1e (0.1.263+) and `tests/test-check-cost.sh` Test 40; `check-findings.sh` validates it; the report renderer
   and `correlation-engine` consume the result.
 - **Invariants:** `blocked` means **unknown** (go unlock the evidence);
   `not-in-scope` means **known, nothing to do**. When in doubt, choose `blocked`

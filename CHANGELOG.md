@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.1.263
+
+Everything left from the maintainer review of `audit-cost`, in one release:
+
+- **Declared standbys expire.** A `resource_intent` declaration now names who decided it
+  (`owner`, optional) and stops applying on its `review_by` date: after that the saving
+  counts again and the report names the owner and the expiry. Declarations with no end date
+  are listed. Findings record the match as `intent {reason, why, owner, review_by, applied,
+  priced}`; `check-cost.sh` enforces this from 0.1.263.
+- **Service names from your topology.** When `/scoutflo:map-topology` has written
+  `topology-export.json`, `report-standard/cost-topology-names.sh` names the owning service
+  beside each finding by exact `resource_ids` match. A resource two services own is marked
+  ambiguous, never guessed; an ARN matches only an ARN, and an export from another account or
+  project names nothing. Without an export nothing changes.
+- **Declared intent in the savings ledger.** A run that marks a resource as a declared
+  standby or similar rejects its open ledger entry (by business context), so it no longer
+  counts as an open saving; an applied or verified item goes on the worklist instead. When the
+  declaration ends and a run counts the resource again, the entry reopens. A rejection you
+  record yourself stays rejected.
+- **Tighter cost checks.** From 0.1.263 the documented ranking is enforced (native figures
+  by descending savings, then indicative figures, then presence facts). The savings total is
+  compared to the cent instead of as text, a missing or non-numeric monthly or annual total is
+  rejected, and the schema's provider list includes azure.
+- **Scheduled audits.** The monthly crontab wrapper checks the savings ledger even when the
+  cost run fails and stops before the run when jq is missing; the verify steps run in a fresh
+  shell and print a checkable result; the ledger workflow notes the `id-token: write` an OIDC
+  credential step needs; the weekly template warns that the Actions cache drops history not
+  read for 7 days.
+
 ## 0.1.262
 
 `audit-cost` keeps a savings ledger, and fixes what running it against real accounts and

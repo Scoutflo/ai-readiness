@@ -784,4 +784,107 @@ ledger | jq '.findings[0].resource_ids=["arn:aws:iam::SENTINEL-ACCOUNT:role/a,b"
 expect_fail "a comma inside a 0.1.262 resource id accepted"
 echo "PASS"
 
+echo "Test 40: a declared intent applies only until its review_by (0.1.263+)"
+# ledger() is the 0.1.262 report (run_date 2026-08-03). intent_report() adds a
+# declared standby that is in force: a finding with no figure carrying intent.
+intent_report() {
+  ledger | jq '.toolkit_version="0.1.263"
+    | .findings += [{id:"COST-AWS-041",title:"standby cluster at 3% CPU",provider:"aws",area:"cost-optimization",signal:"idle-resource",status:"validated-live",
+        affected:["standby-east (declared warm standby)"],estimated_monthly_savings_usd:null,savings_source:null,
+        evidence:[{check:"util",command:"aws cloudwatch get-metric-statistics",observed:"cpu 3%"}],recommendation:"none while the declaration applies",
+        savings_range:null,figure_label:null,timing:null,decision:null,gate:null,double_count_of:null,
+        intent:{reason:"standby",why:"warm standby for the primary region",owner:"platform lead",review_by:"2027-01-01",applied:true,priced:true}}]
+    | .summary.opportunities_total=4 | .summary.presence_fact_opportunities=3'
+}
+intent_report > "$WORK/f.json"; expect_ok "an applied, unexpired declaration with no figure rejected"
+intent_report | jq '.findings[3].intent.review_by=null | .findings[3].intent.owner=null' > "$WORK/f.json"
+expect_ok "an applied declaration with no end date and no owner rejected"
+# The business-context projection writes "" for an undeclared owner or review_by.
+intent_report | jq '.findings[3].intent.review_by="" | .findings[3].intent.owner=""' > "$WORK/f.json"
+expect_ok "an applied declaration copied from the projection (owner and review_by \"\") rejected"
+intent_report | jq '.findings[3].intent.review_by="2026-08-03"' > "$WORK/f.json"
+expect_ok "a declaration on its review_by day rejected"
+# Expired: the counted row keeps its figure and records the lapsed declaration.
+intent_report | jq '.findings[0].intent={reason:"standby",why:"failover capacity",owner:null,review_by:"2026-01-01",applied:false,priced:true}' > "$WORK/f.json"
+expect_ok "an expired declaration whose row keeps its figure rejected"
+intent_report | jq '.findings[3].intent.applied=false | .findings[3].intent.review_by="2026-01-01" | .findings[3].intent.priced=false' > "$WORK/f.json"
+expect_ok "an expired declaration on an unpriced presence row rejected"
+for mutation in \
+  '.findings[3].intent.review_by="2026-01-01"' \
+  '.findings[0].intent={reason:"standby",why:"x",owner:null,review_by:"2027-01-01",applied:true,priced:true}' \
+  '.findings[0].intent={reason:"standby",why:"x",owner:null,review_by:null,applied:true,priced:true}' \
+  '.findings[3].indicative_monthly_usd=50 | .findings[3].indicative_source="list price"' \
+  '.findings[0].intent={reason:"standby",why:"x",owner:null,review_by:"2026-01-01",applied:false,priced:true} | .findings[0].savings_range=null' \
+  '.findings[3].intent.applied=false' \
+  '.findings[0].intent={reason:"standby",why:"x",owner:null,review_by:"2027-01-01",applied:false,priced:true}' \
+  '.findings[3].intent.applied=false | .findings[3].intent.review_by="2026-01-01"' \
+  '.findings[3].savings_range={low:0,realistic:0,stretch:0,currency:"USD",rule:"single-figure"} | .findings[3].figure_label="estimated" | .findings[3].timing="this-quarter" | .summary.savings_build_up.rows=3' \
+  '.findings[3].intent.applied="yes"' \
+  '.findings[3].intent.review_by="next year"' \
+  '.findings[3].intent.reason=""' \
+  '.findings[3].intent.owner="  "' \
+  '.findings[3].intent.review_by=false' \
+  '.findings[3].intent.applied=false | .findings[3].intent.review_by=""' \
+  '.findings[0].intent={reason:"standby",why:"x",owner:null,review_by:"2026-01-01",applied:false,priced:true} | .findings[0].estimated_monthly_savings_usd=null | .findings[0].savings_source=null | .findings[0].figure_label="estimated" | .summary.monthly_savings_identified_usd=0 | .summary.annual_savings_identified_usd=0 | .summary.opportunities_with_native_figure=0 | .summary.presence_fact_opportunities=4 | .summary.savings_pct_of_spend=0 | del(.summary.largest_single_lever)'; do
+  intent_report | jq "$mutation" > "$WORK/f.json"; expect_fail "declared-intent defect accepted: $mutation"
+done
+# A 0.1.262 report is not judged by the 0.1.263 rule.
+intent_report | jq '.toolkit_version="0.1.262" | .findings[3].intent.review_by="2026-01-01"' > "$WORK/f.json"
+expect_ok "a 0.1.262 report judged by the 0.1.263 intent rule"
+echo "PASS"
+
+echo "Test 41: ranking (0.1.263+) — native descending, then indicative descending, then presence facts"
+rank_msg() { sh "$CHECK" "$WORK/f.json" 2>&1 | grep -q "not ranked native figures" ; }
+ranked() {
+  good | jq --arg v "${1:-0.1.263}" '.toolkit_version=$v
+  | .findings[0] as $n | .findings[1] as $p
+  | .findings = [ ($n | .id="COST-AWS-010" | .estimated_monthly_savings_usd=500),
+                  $n,
+                  ($p | .id="COST-AWS-020" | .indicative_monthly_usd=100 | .indicative_source="published gp3 GB-month rate; one class change"),
+                  ($p | .id="COST-AWS-021" | .indicative_monthly_usd=50 | .indicative_source="published gp3 GB-month rate; one class change"),
+                  $p ]'
+}
+ranked > "$WORK/f.json"; rank_msg && fail "a correctly ranked 0.1.263 report was called misordered"
+for mutation in \
+  '.findings |= [.[1], .[0], .[2], .[3], .[4]]' \
+  '.findings |= [.[0], .[1], .[3], .[2], .[4]]' \
+  '.findings |= [.[0], .[1], .[4], .[2], .[3]]' \
+  '.findings |= [.[0], .[1], .[2], .[4], .[3]]'; do
+  ranked | jq "$mutation" > "$WORK/f.json"; rank_msg || fail "misordered 0.1.263 findings accepted: $mutation"
+done
+# Equal figures may sit in either order.
+ranked | jq '.findings[0].estimated_monthly_savings_usd=340' > "$WORK/f.json"
+rank_msg && fail "two equal native figures called misordered"
+# Older reports keep the native-first rule only.
+ranked 0.1.262 | jq '.findings |= [.[1], .[0], .[4], .[3], .[2]]' > "$WORK/f.json"
+rank_msg && fail "a 0.1.262 report judged by the 0.1.263 ranking rule"
+echo "PASS"
+
+echo "Test 42: money totals compare to the cent, not as strings"
+mutate '.findings[0].estimated_monthly_savings_usd=0.1
+  | .findings = [.findings[0] | .id="COST-AWS-002" | .estimated_monthly_savings_usd=0.2] + .findings
+  | .summary.opportunities_total=3 | .summary.opportunities_with_native_figure=2
+  | .summary.monthly_savings_identified_usd=0.3 | .summary.annual_savings_identified_usd=3.6
+  | .summary.largest_single_lever={id:"COST-AWS-002",monthly_usd:0.2,title:"right-size"}'
+expect_ok "0.1 + 0.2 declared as 0.3 rejected (float noise compared as a string)"
+mutate '.summary.monthly_savings_identified_usd=340.02 | .summary.annual_savings_identified_usd=4080.24'
+expect_fail "a total two cents off the rows accepted"
+echo "PASS"
+
+echo "Test 43: the savings totals must be present and numeric"
+zero() { good | jq '.findings = [.findings[1]] | .summary.opportunities_total = 1 | .summary.opportunities_with_native_figure = 0
+  | .summary.presence_fact_opportunities = 1 | .summary.monthly_savings_identified_usd = 0 | .summary.annual_savings_identified_usd = 0
+  | .summary.largest_single_lever = null'; }
+zero > "$WORK/f.json"; expect_ok "an honest unpriced report rejected"
+for mutation in \
+  'del(.summary.monthly_savings_identified_usd)' \
+  'del(.summary.annual_savings_identified_usd)' \
+  '.summary.monthly_savings_identified_usd = null' \
+  '.summary.monthly_savings_identified_usd = "0"'; do
+  zero | jq "$mutation" > "$WORK/f.json"; expect_fail "a missing or non-numeric savings total accepted: $mutation"
+done
+mutate '.summary.monthly_savings_identified_usd = "340"'
+expect_fail "a savings total written as a string accepted"
+echo "PASS"
+
 echo "=== check-cost self-test passed ==="
