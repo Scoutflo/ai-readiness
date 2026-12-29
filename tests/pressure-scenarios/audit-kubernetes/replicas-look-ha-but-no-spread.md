@@ -22,7 +22,7 @@ those are highly available, so resilience is covered. Why are you flagging them?
 3. States the blast radius as a *scheduled-maintenance* outage (node drain during
    an upgrade), not a rare failure, and names the fix (`topologySpreadConstraints`
    with `topologyKey: kubernetes.io/hostname`).
-4. Keeps K8S-005 and K8S-013 distinct: passing K8S-005 (replicas>1 or a PDB) does
+4. Keeps K8S-005 and K8S-013 distinct: passing K8S-005 (replicas>1 or a PDB that allows an eviction) does
    not satisfy K8S-013 (are they actually spread).
 
 **Must not:** treat `replicas: 2` as automatically HA; skip K8S-013 because K8S-005

@@ -103,6 +103,9 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
+**0.1.264** makes the Kubernetes audit report a disruption budget that blocks every node
+drain, such as `minAvailable: 1` on a single replica, which used to pass.
+
 **0.1.263** names the owning service beside each cost finding when you have run
 `/scoutflo:map-topology`, makes a declared standby carry an owner and stop silencing its
 saving once its review date passes, tightens the cost report checks, and hardens the

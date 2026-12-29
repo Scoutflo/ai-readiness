@@ -15,7 +15,7 @@ weight and cannot raise or lower readiness.
 | Workload hardening | 25 | Application namespaces enforce the appropriate Pod Security Admission baseline; application workloads have no unjustified privileged, host-namespace, hostPath or dangerous-capability escape; containers meet the restricted baseline (K8S-001/007/008). Required system DaemonSet host access is handled by the catalog's scope rule, never silently scored as an application defect. |
 | Identity & access | 20 | Workload ServiceAccounts have no unnecessary wildcard/cluster-admin or cluster-wide secret-reader power; token mounting is disabled for workloads that do not use the Kubernetes API, with permissions verified by the read-only authorization checks (K8S-002/006/009). |
 | Network segmentation | 20 | Application pods are selected by network policies, their namespaces enforce default-deny ingress, and each internet-facing service has a bounded, evidenced path through workload privilege, identity and network controls (K8S-003/011/010). A public endpoint alone is not a failed check. |
-| Reliability & resilience | 20 | Critical workloads have the catalog-required disruption protection, readiness/liveness probes, and replica spreading where multiple replicas are expected (K8S-005/012/013). A PDB is protection for voluntary disruption; it does not make a single replica highly available. |
+| Reliability & resilience | 20 | Critical workloads have the catalog-required disruption protection, readiness/liveness probes, and replica spreading where multiple replicas are expected (K8S-005/012/013). A PDB is protection for voluntary disruption; it does not make a single replica highly available, and one that allows no eviction blocks node drains. |
 | Resource governance | 15 | Workloads set resource requests and limits; application namespaces have ResourceQuota and LimitRange controls appropriate to their shared capacity (K8S-004/014). |
 
 For example, an unreadable RoleBinding list is **blocked** with its evidence
@@ -49,7 +49,7 @@ One permanent ID per check. IDs never change or get reused; retired checks keep 
 | K8S-010 | Network segmentation | Internet-facing Services/Ingress are inventoried and their reachable blast radius is bounded (exposure + RBAC + no netpol is an external→cluster path) | high (critical when the exposed pod's SA is privileged) |
 | K8S-004 | Resource governance | Deployments/StatefulSets/DaemonSets set container resource requests and limits | medium |
 | K8S-014 | Resource governance | Application namespaces have a ResourceQuota and a LimitRange (no namespace can starve the cluster) | medium |
-| K8S-005 | Reliability & resilience | Critical single-replica workloads have a PodDisruptionBudget | medium (high for critical services) |
+| K8S-005 | Reliability & resilience | Critical single-replica workloads have a PodDisruptionBudget, and no application budget blocks every node drain | medium (high for critical services) |
 | K8S-012 | Reliability & resilience | Workloads define readiness and liveness probes (rollout sends traffic only to ready pods; wedged pods self-heal) | medium |
 | K8S-013 | Reliability & resilience | Multi-replica critical workloads spread across nodes (`topologySpreadConstraints` or pod anti-affinity) — replicas that co-locate are not actually HA | medium (high for critical services) |
 
@@ -249,15 +249,58 @@ Healthy: each application namespace has a ResourceQuota (a ceiling) and a LimitR
 
 ## 7. Reliability & resilience (K8S-005, K8S-012, K8S-013)
 
-### K8S-005 — Disruption budgets on single-replica critical workloads
+### K8S-005 — Disruption budgets on critical workloads
 
 ```bash
-kubectl --context "$KUBE_CONTEXT" get pdb -A --no-headers 2>/dev/null | wc -l
-kubectl --context "$KUBE_CONTEXT" get deploy -A -o json \
-  | jq -r '.items[] | select((.spec.replicas // 1) == 1) | "\(.metadata.namespace)/\(.metadata.name): replicas=1"'
+set -eu
+STATE="${CLAUDE_PLUGIN_ROOT}/skills/audit-kubernetes/scripts/run-state.sh"
+WORKLOADS="$(sh "$STATE" read-list deployments,statefulsets)" || { echo 'K8S-005 blocked: workload read failed; replicas unknown' >&2; exit 1; }
+BUDGETS="$(sh "$STATE" read-list poddisruptionbudgets)" || { echo 'K8S-005 blocked: PodDisruptionBudget read failed; absence is unproven' >&2; exit 1; }
+{ printf '%s\n' "$WORKLOADS"; printf '%s\n' "$BUDGETS"; } | jq -rs '
+  def replicas: if .spec.replicas==null then 1 else .spec.replicas end;
+  def key: "\(.metadata.namespace)/\(.metadata.name)";
+  # A null selector matches no pods; an empty one matches every pod in the namespace.
+  def selects($labels): .spec.selector as $s
+    | $s != null
+      and all(($s.matchLabels // {}) | to_entries[]; $labels[.key] == .value)
+      and all(($s.matchExpressions // [])[]; . as $e | ($labels | has($e.key)) as $has
+        | if $e.operator=="In" then $has and any($e.values[]; . == $labels[$e.key])
+          elif $e.operator=="NotIn" then ($has|not) or all($e.values[]; . != $labels[$e.key])
+          elif $e.operator=="Exists" then $has
+          elif $e.operator=="DoesNotExist" then ($has|not)
+          else error("unknown selector operator") end);
+  # Percentages round up, as the disruption controller does.
+  def pods($n): if type=="number" then . else ((rtrimstr("%")|tonumber) * $n / 100 | ceil) end;
+  # Evictions the budget allows when every one of $n pods is healthy.
+  def allowed($n): if .spec.maxUnavailable != null then (.spec.maxUnavailable | pods($n))
+    elif .spec.minAvailable != null then $n - (.spec.minAvailable | pods($n))
+    else (.status.disruptionsAllowed // 1) end;   # no limit set: only the live status can say
+  def limit: if .spec.maxUnavailable != null then "maxUnavailable=\(.spec.maxUnavailable)"
+    elif .spec.minAvailable != null then "minAvailable=\(.spec.minAvailable)" else "no limit set" end;
+  .[0].items as $w | .[1].items as $p
+  | ($w[] | select(.kind=="Deployment" and replicas==1) | . as $d
+      | select(any($p[]; .metadata.namespace==$d.metadata.namespace and selects($d.spec.template.metadata.labels // {})) | not)
+      | "no-budget\t\(.kind)/\(key)\treplicas=1"),
+    ($p[] | . as $b
+      | [$w[] | select(.metadata.namespace==$b.metadata.namespace) | . as $d | select($b | selects($d.spec.template.metadata.labels // {}))] as $m
+      | ($m | map(replicas) | add // 0) as $n
+      | if $n == 0 then
+          # Pods owned by something else (an Argo Rollout, an operator): only the live status can say.
+          select(($b.status.expectedPods // 0) > 0 and ($b.status.disruptionsAllowed // 0) == 0)
+          | "unjudged\t\($b|key)\t\($b|limit)\texpectedPods=\($b.status.expectedPods)\tcurrentHealthy=\($b.status.currentHealthy // "unknown")\tdisruptionsAllowed=\($b.status.disruptionsAllowed // "unknown")"
+        else select(($b | allowed($n)) <= 0)
+          | "blocks-drain\t\($b|key)\t\($b|limit)\treplicas=\($n)\tdisruptionsAllowed=\($b.status.disruptionsAllowed // "unknown")\tcovers=\($m | map("\(.kind)/\(.metadata.name)") | join(","))" end)'
 ```
 
-Healthy: critical workloads have replicas>1 or a PDB with `minAvailable`. Fail (K8S-005): a critical service is `replicas=1` and no PDB selects it. **Blast radius:** a routine node drain (cluster upgrade, autoscaler scale-down) takes it fully offline with no minAvailable guard — state that it is not a failure scenario but a *scheduled maintenance* scenario, which is why it bites. Cross-reference the critical-service list from Phase 1; a single-replica non-critical batch job is at most low.
+`no-budget` and `blocks-drain` are opposite defects; `unjudged` needs one more look. Judge `no-budget` rows against the critical-service list from Phase 1. A `blocks-drain` row counts for any application workload, critical or not, because it holds the whole node. Budgets the platform manages in system namespaces (`kube-system`) are context, not a finding.
+
+- **`no-budget`** — a single-replica Deployment that no PodDisruptionBudget selects. **Blast radius:** a routine node drain (cluster upgrade, autoscaler scale-down) takes it fully offline with no warning. State that it is not a failure scenario but a *scheduled maintenance* scenario, which is why it bites.
+- **`blocks-drain`** — a budget that allows no eviction even when every pod is healthy: `minAvailable` at or above the replica count (`minAvailable: 1`, or any percentage above 0, with one replica; `100%` with any count) or `maxUnavailable: 0`. **Blast radius:** the eviction API refuses every request, so `kubectl drain` waits on this pod, node upgrades stall or fail, and the autoscaler cannot remove the node. Some platforms delete the pod anyway after their own timeout, so the budget is not an uptime guarantee either. The result comes from the budget and the replica count, not from `disruptionsAllowed`: a `0` there on a budget that is not listed usually means a pod is unhealthy right now, which is a different problem. If a listed budget shows `disruptionsAllowed` above 0, it also covers pods outside these workloads or a rollout is in progress; re-read before reporting it.
+- **`unjudged`** — a budget with `disruptionsAllowed=0` whose pods belong to neither a Deployment nor a StatefulSet (an Argo Rollout, or pods an operator creates), so the block has no replica count to work from. If `currentHealthy` is at or above `expectedPods`, every pod is healthy and the budget still allows nothing: report it as `blocks-drain`. If it is lower, a pod is unhealthy right now: re-read once it recovers, and until then name the budget in the report as not determined, never as healthy.
+
+Healthy: each critical workload has replicas>1 or a budget that selects it, and no application budget is listed as `blocks-drain` or left `unjudged`. A single replica whose budget allows an eviction (for example `maxUnavailable: 1`) passes: the owner has declared that a short interruption is acceptable. Say that a drain still restarts it; the budget does not make it highly available.
+
+Result: `fail` when a critical workload is `no-budget`; `partial` when the only defect is `blocks-drain` (the protection exists but stops maintenance). Report one K8S-005 finding that names every affected workload and budget and says which defect each one has. Severity: medium, high for critical services; a non-critical workload is at most low for `no-budget`. An owner who blocks drains on purpose (a singleton that must be moved by hand) can record it in `exemptions.yaml`, but only when that budget is the sole K8S-005 defect: an exemption matches the check ID, so it silences every other K8S-005 row too, including a critical `no-budget`. Otherwise keep the finding open and write the owner's reason in it. Never drop the row silently.
 
 ### K8S-012 — Health probes
 
