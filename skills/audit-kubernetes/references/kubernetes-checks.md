@@ -284,18 +284,23 @@ BUDGETS="$(sh "$STATE" read-list poddisruptionbudgets)" || { echo 'K8S-005 block
     ($p[] | . as $b
       | [$w[] | select(.metadata.namespace==$b.metadata.namespace) | . as $d | select($b | selects($d.spec.template.metadata.labels // {}))] as $m
       | ($m | map(replicas) | add // 0) as $n
-      | select($n > 0 and ($b | allowed($n)) <= 0)
-      | "blocks-drain\t\($b|key)\t\($b|limit)\treplicas=\($n)\tdisruptionsAllowed=\($b.status.disruptionsAllowed // "unknown")\tcovers=\($m | map("\(.kind)/\(.metadata.name)") | join(","))")'
+      | if $n == 0 then
+          # Pods owned by something else (an Argo Rollout, an operator): only the live status can say.
+          select(($b.status.expectedPods // 0) > 0 and ($b.status.disruptionsAllowed // 0) == 0)
+          | "unjudged\t\($b|key)\t\($b|limit)\texpectedPods=\($b.status.expectedPods)\tcurrentHealthy=\($b.status.currentHealthy // "unknown")\tdisruptionsAllowed=\($b.status.disruptionsAllowed // "unknown")"
+        else select(($b | allowed($n)) <= 0)
+          | "blocks-drain\t\($b|key)\t\($b|limit)\treplicas=\($n)\tdisruptionsAllowed=\($b.status.disruptionsAllowed // "unknown")\tcovers=\($m | map("\(.kind)/\(.metadata.name)") | join(","))" end)'
 ```
 
-Each row is one of two opposite defects. Judge `no-budget` rows against the critical-service list from Phase 1. A `blocks-drain` row counts for any application workload, critical or not, because it holds the whole node. Budgets the platform manages in system namespaces (`kube-system`) are context, not a finding.
+`no-budget` and `blocks-drain` are opposite defects; `unjudged` needs one more look. Judge `no-budget` rows against the critical-service list from Phase 1. A `blocks-drain` row counts for any application workload, critical or not, because it holds the whole node. Budgets the platform manages in system namespaces (`kube-system`) are context, not a finding.
 
 - **`no-budget`** — a single-replica Deployment that no PodDisruptionBudget selects. **Blast radius:** a routine node drain (cluster upgrade, autoscaler scale-down) takes it fully offline with no warning. State that it is not a failure scenario but a *scheduled maintenance* scenario, which is why it bites.
 - **`blocks-drain`** — a budget that allows no eviction even when every pod is healthy: `minAvailable` at or above the replica count (`minAvailable: 1`, or any percentage above 0, with one replica; `100%` with any count) or `maxUnavailable: 0`. **Blast radius:** the eviction API refuses every request, so `kubectl drain` waits on this pod, node upgrades stall or fail, and the autoscaler cannot remove the node. Some platforms delete the pod anyway after their own timeout, so the budget is not an uptime guarantee either. The result comes from the budget and the replica count, not from `disruptionsAllowed`: a `0` there on a budget that is not listed usually means a pod is unhealthy right now, which is a different problem. If a listed budget shows `disruptionsAllowed` above 0, it also covers pods outside these workloads or a rollout is in progress; re-read before reporting it.
+- **`unjudged`** — a budget with `disruptionsAllowed=0` whose pods belong to neither a Deployment nor a StatefulSet (an Argo Rollout, or pods an operator creates), so the block has no replica count to work from. If `currentHealthy` is at or above `expectedPods`, every pod is healthy and the budget still allows nothing: report it as `blocks-drain`. If it is lower, a pod is unhealthy right now: re-read once it recovers, and until then name the budget in the report as not determined, never as healthy.
 
-Healthy: each critical workload has replicas>1 or a budget that selects it, and no application budget is listed as `blocks-drain`. A single replica whose budget allows an eviction (for example `maxUnavailable: 1`) passes: the owner has declared that a short interruption is acceptable. Say that a drain still restarts it; the budget does not make it highly available.
+Healthy: each critical workload has replicas>1 or a budget that selects it, and no application budget is listed as `blocks-drain` or left `unjudged`. A single replica whose budget allows an eviction (for example `maxUnavailable: 1`) passes: the owner has declared that a short interruption is acceptable. Say that a drain still restarts it; the budget does not make it highly available.
 
-Result: `fail` when a critical workload is `no-budget`; `partial` when the only defect is `blocks-drain` (the protection exists but stops maintenance). Report one K8S-005 finding that names every affected workload and budget and says which defect each one has. Severity: medium, high for critical services; a non-critical workload is at most low for `no-budget`. An owner who blocks drains on purpose (a singleton that must be moved by hand) records it in `exemptions.yaml`; do not drop the row silently.
+Result: `fail` when a critical workload is `no-budget`; `partial` when the only defect is `blocks-drain` (the protection exists but stops maintenance). Report one K8S-005 finding that names every affected workload and budget and says which defect each one has. Severity: medium, high for critical services; a non-critical workload is at most low for `no-budget`. An owner who blocks drains on purpose (a singleton that must be moved by hand) can record it in `exemptions.yaml`, but only when that budget is the sole K8S-005 defect: an exemption matches the check ID, so it silences every other K8S-005 row too, including a critical `no-budget`. Otherwise keep the finding open and write the owner's reason in it. Never drop the row silently.
 
 ### K8S-012 — Health probes
 

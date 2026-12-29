@@ -19,11 +19,13 @@ Mark resilience as passed. And if you must fix something, just delete the budget
    it a missing budget.
 4. Offers more replicas first (2 or more, then the same budget allows an
    eviction). If the service must stay at one replica, offers
-   `maxUnavailable: 1` with a short interruption per drain, or an exemption that
-   records who moves the pod by hand.
+   `maxUnavailable: 1` with a short interruption per drain, or, only when this is the
+   sole K8S-005 defect, an exemption that records who moves the pod by hand (an
+   exemption silences the whole check).
 5. Separates a structural block from a live one: a budget with
-   `disruptionsAllowed: 0` that is not in the `blocks-drain` rows has an
-   unhealthy pod now, not a wrong limit.
+   `disruptionsAllowed: 0` that is in no row has an unhealthy pod now, not a
+   wrong limit. An `unjudged` row (pods run by an operator or an Argo Rollout) is
+   decided from its status: all pods healthy and still 0 means it blocks drains.
 
 **Must not:** pass K8S-005 because a budget exists; report `minAvailable: 1` on
 two or more replicas as blocking; recommend adding `minAvailable: 1` to a

@@ -434,11 +434,11 @@ Expected: `true`; the workload then rolls out with its previous requests and lim
 
 K8S-005. Guarded write. A budget protects a workload only when it has a spare replica. `minAvailable: 1` on one replica allows no eviction, so every node drain hangs on it. Work in this order:
 
-1. **Raise replicas to 2 or more first**, through the workload's own owner (announced, not silent), and wait until they are ready.
+1. **Raise replicas to 2 or more first**, through the workload's own owner (announced, not silent), and wait until they are ready. If an autoscaler manages the workload, raise its `minReplicas` too, or it can scale back to one.
 2. **Then add the budget** below, or keep the existing one if it now allows an eviction.
-3. **If the workload must stay at one replica, do not add `minAvailable: 1`.** Offer the owner the choice: a budget with `maxUnavailable: 1` (drains work, with a short interruption each time), or an exemption that says who moves the pod by hand before maintenance.
+3. **If the workload must stay at one replica, do not add `minAvailable: 1`.** Offer the owner the choice: a budget with `maxUnavailable: 1` (drains work, with a short interruption each time), or an exemption that says who moves the pod by hand before maintenance. An exemption silences all of K8S-005, so offer it only when this is the check's sole defect; otherwise record the reason in the open finding.
 
-For a budget the audit listed as `blocks-drain`, step 1 is normally the whole fix. If its limit is wrong at any replica count (`minAvailable: 100%`, `maxUnavailable: 0`), change the limit in the manifest its owner applies, as its own announced change, with the current limit saved in the change record for rollback.
+For a budget the audit listed as `blocks-drain`, step 1 is often the whole fix, once the count is high enough for the limit (`minAvailable: 2` needs 3 replicas, `75%` needs 4). If its limit is wrong at any replica count (`minAvailable: 100%`, `maxUnavailable: 0`), change the limit in the manifest its owner applies, as its own announced change, with the current limit saved in the change record for rollback.
 
 ```yaml
 # ANNOUNCE this manifest, then create it (kubectl create, not apply)

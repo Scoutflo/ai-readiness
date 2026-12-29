@@ -11,7 +11,10 @@
   `partial` with a K8S-005 finding, so the Reliability category can score lower than before on
   an unchanged cluster. A single replica with no budget is still a `fail`, and a budget that
   allows an eviction is still a `pass`. IDs, categories and weights are unchanged. A deliberate
-  blocking budget goes in `exemptions.yaml`.
+  blocking budget can go in `exemptions.yaml` when it is the only K8S-005 defect; an exemption
+  silences the whole check, not one budget.
+- **Pods run by an operator or an Argo Rollout.** A budget over them that currently allows no
+  eviction is listed as `unjudged`, to be decided from its live status.
 - **Selector match.** The check now joins each budget to its workloads by selector, and a
   denied or malformed read is `blocked` instead of counting as "no budget".
 - **`setup-kubernetes`** raises replicas before it adds a budget, no longer suggests
