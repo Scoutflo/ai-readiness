@@ -44,7 +44,7 @@ extract() {
     "$ROOT/skills/audit-kubernetes/references/kubernetes-checks.md" > "$TASK_TMP/$1.sh"
   [ -s "$TASK_TMP/$1.sh" ] || fail "missing check $1"
 }
-for id in K8S-003 K8S-005 K8S-008 K8S-009 K8S-011; do extract "$id"; done
+for id in K8S-003 K8S-005 K8S-008 K8S-009 K8S-011 K8S-013; do extract "$id"; done
 check() { "$TEST_SHELL" "$TASK_TMP/$1.sh"; }
 
 echo 'Test 1: effective container hardening preserves false and container-over-Pod precedence'
@@ -183,7 +183,7 @@ jq -n '
   ]}' > "$STUB_PDBS"
 check K8S-005 > "$TASK_TMP/output"
 awk -F '\t' '$1=="no-budget"{print $2}' "$TASK_TMP/output" | LC_ALL=C sort > "$TASK_TMP/actual"
-printf 'Deployment/app/bare\nDeployment/app/bare-default\nDeployment/app/exists-absent\nDeployment/app/notin-same\nDeployment/app/null-sel\nDeployment/app/off-ns\n' > "$TASK_TMP/expected"
+printf 'Deployment/app/bare\nDeployment/app/bare-default\nDeployment/app/exists-absent\nDeployment/app/notin-same\nDeployment/app/null-sel\nDeployment/app/off-ns\nStatefulSet/app/bare-db\n' > "$TASK_TMP/expected"
 cmp -s "$TASK_TMP/expected" "$TASK_TMP/actual" || { cat "$TASK_TMP/output" >&2; fail 'unprotected single replicas wrong'; }
 awk -F '\t' '$1=="blocks-drain"{print $2}' "$TASK_TMP/output" | LC_ALL=C sort > "$TASK_TMP/actual"
 printf 'app/db\napp/exists\napp/expr\napp/notin-absent\napp/notin-other\napp/one-min1\napp/one-pct\napp/three-full\napp/three-max0\napp/two-min2\napp/unset-zero\n' > "$TASK_TMP/expected"
@@ -204,4 +204,40 @@ for resource in deployments,statefulsets poddisruptionbudgets; do
   [ ! -s "$TASK_TMP/output" ] || fail "denied $resource read still produced rows"
 done
 echo PASS
-echo 'Kubernetes posture predicates: 7 cases passed'
+
+echo 'Test 8: K8S-013 counts the nodes each workload really runs on'
+jq -n '
+  def w($kind;$ns;$name;$n;$spec): {kind:$kind,metadata:{namespace:$ns,name:$name},spec:{replicas:$n,template:{spec:$spec}}};
+  {items:[
+    w("Deployment";"app";"stacked";2;{}), w("Deployment";"app";"spread";2;{}), w("StatefulSet";"app";"stacked";2;{}), w("Deployment";"other";"stacked";2;{}),
+    w("Deployment";"app";"pending";2;{}), w("Deployment";"app";"single";1;{}),
+    w("Deployment";"app";"has-rule";2;{topologySpreadConstraints:[{}]}), w("Deployment";"app";"has-anti";2;{affinity:{podAntiAffinity:{}}})
+  ]}' > "$STUB_WORKLOADS"
+jq -n '
+  def p($ns;$kind;$owner;$hash;$node): {metadata:({namespace:$ns,ownerReferences:[{kind:"Other",name:"x"},{kind:$kind,name:$owner,controller:true}]} + (if $hash then {labels:{"pod-template-hash":$hash}} else {} end)),spec:(if $node then {nodeName:$node} else {} end),status:{phase:"Running",containerStatuses:[{restartCount:3}]}};
+  {items:[
+    p("app";"ReplicaSet";"stacked-h1";"h1";"n1"), p("app";"ReplicaSet";"stacked-h2";"h2";"n1"),
+    (p("app";"ReplicaSet";"stacked-h1";"h1";"n2") | .metadata.deletionTimestamp="2026-01-01T00:00:00Z"),
+    (p("app";"ReplicaSet";"stacked-h1";"h1";"n3") | .status.phase="Failed"), (p("app";"ReplicaSet";"stacked-h1";"h1";"n4") | .status.phase="Succeeded"),
+    p("app";"ReplicaSet";"spread-h1";"h1";"n1"), p("app";"ReplicaSet";"spread-h1";"h1";"n2"),
+    p("app";"StatefulSet";"stacked";null;"n1"), p("app";"StatefulSet";"stacked";null;"n2"),
+    p("other";"ReplicaSet";"stacked-h1";"h1";"n5"),
+    p("app";"ReplicaSet";"pending-h1";"h1";null),
+    {metadata:{namespace:"app",name:"bare-pod"},spec:{nodeName:"n1"},status:{phase:"Running"}}
+  ]}' > "$STUB_PODS"
+check K8S-013 | LC_ALL=C sort > "$TASK_TMP/output"
+{
+  printf 'Deployment/app/pending\treplicas=2\tno-spread-rule\tpods=0\tnodes=0\n'
+  printf 'Deployment/app/spread\treplicas=2\tno-spread-rule\tpods=2\tnodes=2\n'
+  printf 'Deployment/app/stacked\treplicas=2\tno-spread-rule\tpods=2\tnodes=1\n'
+  printf 'Deployment/other/stacked\treplicas=2\tno-spread-rule\tpods=1\tnodes=1\n'
+  printf 'StatefulSet/app/stacked\treplicas=2\tno-spread-rule\tpods=2\tnodes=2\n'
+} > "$TASK_TMP/expected"
+cmp -s "$TASK_TMP/expected" "$TASK_TMP/output" || { cat "$TASK_TMP/output" >&2; fail 'live placement wrong'; }
+for resource in deployments,statefulsets pods; do
+  if (STUB_DENY=$resource; export STUB_DENY; check K8S-013) > "$TASK_TMP/output" 2> "$TASK_TMP/error"; then fail "denied $resource read passed"; fi
+  grep -q 'K8S-013 blocked' "$TASK_TMP/error" || fail 'denied read lacks blocked explanation'
+  [ ! -s "$TASK_TMP/output" ] || fail "denied $resource read still produced rows"
+done
+echo PASS
+echo 'Kubernetes posture predicates: 8 cases passed'

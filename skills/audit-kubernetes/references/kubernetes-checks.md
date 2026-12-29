@@ -249,6 +249,8 @@ Healthy: each application namespace has a ResourceQuota (a ceiling) and a LimitR
 
 ## 7. Reliability & resilience (K8S-005, K8S-012, K8S-013)
 
+**Which rows count, for K8S-005 and K8S-013.** Rows in system namespaces (section 8) are context, never a finding. With a critical-service list from Phase 1, judge the critical workloads against it. Without one, no workload can be called non-critical: judge every application workload, use the medium default, and say in the finding that no critical list was available.
+
 ### K8S-005 — Disruption budgets on critical workloads
 
 ```bash
@@ -278,7 +280,7 @@ BUDGETS="$(sh "$STATE" read-list poddisruptionbudgets)" || { echo 'K8S-005 block
   def limit: if .spec.maxUnavailable != null then "maxUnavailable=\(.spec.maxUnavailable)"
     elif .spec.minAvailable != null then "minAvailable=\(.spec.minAvailable)" else "no limit set" end;
   .[0].items as $w | .[1].items as $p
-  | ($w[] | select(.kind=="Deployment" and replicas==1) | . as $d
+  | ($w[] | select(replicas==1) | . as $d
       | select(any($p[]; .metadata.namespace==$d.metadata.namespace and selects($d.spec.template.metadata.labels // {})) | not)
       | "no-budget\t\(.kind)/\(key)\treplicas=1"),
     ($p[] | . as $b
@@ -292,15 +294,22 @@ BUDGETS="$(sh "$STATE" read-list poddisruptionbudgets)" || { echo 'K8S-005 block
           | "blocks-drain\t\($b|key)\t\($b|limit)\treplicas=\($n)\tdisruptionsAllowed=\($b.status.disruptionsAllowed // "unknown")\tcovers=\($m | map("\(.kind)/\(.metadata.name)") | join(","))" end)'
 ```
 
-`no-budget` and `blocks-drain` are opposite defects; `unjudged` needs one more look. Judge `no-budget` rows against the critical-service list from Phase 1. A `blocks-drain` row counts for any application workload, critical or not, because it holds the whole node. Budgets the platform manages in system namespaces (`kube-system`) are context, not a finding.
+`no-budget` and `blocks-drain` are opposite defects; `unjudged` needs one more look. A `blocks-drain` row counts for any application workload, critical or not, because it holds the whole node.
 
-- **`no-budget`** — a single-replica Deployment that no PodDisruptionBudget selects. **Blast radius:** a routine node drain (cluster upgrade, autoscaler scale-down) takes it fully offline with no warning. State that it is not a failure scenario but a *scheduled maintenance* scenario, which is why it bites.
+- **`no-budget`** — a single-replica Deployment or StatefulSet that no PodDisruptionBudget selects. For a StatefulSet, advise more replicas only if the software replicates its own data; a second replica of a plain database is a second, empty database. Otherwise the fix is a budget with `maxUnavailable: 1`, which accepts a short interruption. **Blast radius:** a routine node drain (cluster upgrade, autoscaler scale-down) takes it fully offline with no warning. State that it is not a failure scenario but a *scheduled maintenance* scenario, which is why it bites.
 - **`blocks-drain`** — a budget that allows no eviction even when every pod is healthy: `minAvailable` at or above the replica count (`minAvailable: 1`, or any percentage above 0, with one replica; `100%` with any count) or `maxUnavailable: 0`. **Blast radius:** the eviction API refuses every request, so `kubectl drain` waits on this pod, node upgrades stall or fail, and the autoscaler cannot remove the node. Some platforms delete the pod anyway after their own timeout, so the budget is not an uptime guarantee either. The result comes from the budget and the replica count, not from `disruptionsAllowed`: a `0` there on a budget that is not listed usually means a pod is unhealthy right now, which is a different problem. If a listed budget shows `disruptionsAllowed` above 0, it also covers pods outside these workloads or a rollout is in progress; re-read before reporting it.
 - **`unjudged`** — a budget with `disruptionsAllowed=0` whose pods belong to neither a Deployment nor a StatefulSet (an Argo Rollout, or pods an operator creates), so the block has no replica count to work from. If `currentHealthy` is at or above `expectedPods`, every pod is healthy and the budget still allows nothing: report it as `blocks-drain`. If it is lower, a pod is unhealthy right now: re-read once it recovers, and until then name the budget in the report as not determined, never as healthy.
 
-Healthy: each critical workload has replicas>1 or a budget that selects it, and no application budget is listed as `blocks-drain` or left `unjudged`. A single replica whose budget allows an eviction (for example `maxUnavailable: 1`) passes: the owner has declared that a short interruption is acceptable. Say that a drain still restarts it; the budget does not make it highly available.
+Healthy: each workload that counts has replicas>1 or a budget that selects it, and no application budget is listed as `blocks-drain` or left `unjudged`. A single replica whose budget allows an eviction (for example `maxUnavailable: 1`) passes: the owner has declared that a short interruption is acceptable. Say that a drain still restarts it; the budget does not make it highly available.
 
-Result: `fail` when a critical workload is `no-budget`; `partial` when the only defect is `blocks-drain` (the protection exists but stops maintenance). Report one K8S-005 finding that names every affected workload and budget and says which defect each one has. Severity: medium, high for critical services; a non-critical workload is at most low for `no-budget`. An owner who blocks drains on purpose (a singleton that must be moved by hand) can record it in `exemptions.yaml`, but only when that budget is the sole K8S-005 defect: an exemption matches the check ID, so it silences every other K8S-005 row too, including a critical `no-budget`. Otherwise keep the finding open and write the owner's reason in it. Never drop the row silently.
+Result, first match wins:
+
+1. `fail` — a workload that counts is `no-budget`: a critical one, or any application workload when there is no critical list.
+2. `partial` — an application budget is `blocks-drain` (the protection exists but stops maintenance).
+3. `blocked` — the only open question is an `unjudged` budget whose pods are unhealthy right now; name it in the reason.
+4. `pass` — none of the above. With a critical list, single replicas that are not on it do not change the result: note how many have no budget.
+
+ Report one K8S-005 finding that names every affected workload and budget and says which defect each one has. Severity: medium, high when a critical service is affected. An owner who blocks drains on purpose (a singleton that must be moved by hand) can record it in `exemptions.yaml`, but only when that budget is the sole K8S-005 defect: an exemption matches the check ID, so it silences every other K8S-005 row too, including a critical `no-budget`. Otherwise keep the finding open and write the owner's reason in it. Never drop the row silently.
 
 ### K8S-012 — Health probes
 
@@ -316,18 +325,26 @@ Healthy: application workloads define readiness and liveness probes. Fail (K8S-0
 ### K8S-013 — Replica spread (HA that is actually HA)
 
 ```bash
-kubectl --context "$KUBE_CONTEXT" get deploy,sts -A -o json | jq -r '
-  .items[] | select((.spec.replicas // 1) > 1)
+set -eu
+STATE="${CLAUDE_PLUGIN_ROOT}/skills/audit-kubernetes/scripts/run-state.sh"
+WORKLOADS="$(sh "$STATE" read-list deployments,statefulsets)" || { echo 'K8S-013 blocked: workload read failed; spread rules unknown' >&2; exit 1; }
+PODS="$(sh "$STATE" read-list pods)" || { echo 'K8S-013 blocked: Pod read failed; current placement unknown' >&2; exit 1; }
+{ printf '%s\n' "$WORKLOADS"; printf '%s\n' "$PODS"; } | jq -rs '
+  # The workload that owns a Pod; a Deployment owns it through a ReplicaSet named <deployment>-<hash>.
+  def workload: . as $p | first(.metadata.ownerReferences[]? | select(.controller==true)) as $o
+    | if $o.kind=="ReplicaSet" then "Deployment/\($p.metadata.namespace)/\($o.name | rtrimstr("-" + ($p.metadata.labels["pod-template-hash"] // "")))"
+      else "\($o.kind)/\($p.metadata.namespace)/\($o.name)" end;
+  (reduce (.[1].items[] | select(.spec.nodeName != null and .metadata.deletionTimestamp==null
+        and .status.phase != "Succeeded" and .status.phase != "Failed")) as $p
+      ({}; .[$p | workload] += [$p.spec.nodeName])) as $placed
+  | .[0].items[] | select((.spec.replicas // 1) > 1)
   | select((.spec.template.spec.topologySpreadConstraints==null)
       and (.spec.template.spec.affinity.podAntiAffinity==null))
-  | "\(.kind)/\(.metadata.namespace)/\(.metadata.name)\treplicas=\(.spec.replicas)\tno topologySpread / no podAntiAffinity"'
-
-# Live corroboration: are the replicas actually on distinct nodes right now?
-kubectl --context "$KUBE_CONTEXT" get pods -A -o wide --no-headers 2>/dev/null \
-  | awk '{print $1"\t"$8}' | sort | uniq -c   # count pods per (namespace,node) — same node = co-located
+  | "\(.kind)/\(.metadata.namespace)/\(.metadata.name)" as $key | ($placed[$key] // []) as $nodes
+  | "\($key)\treplicas=\(.spec.replicas)\tno-spread-rule\tpods=\($nodes|length)\tnodes=\($nodes|unique|length)"'
 ```
 
-Healthy: multi-replica critical workloads set `topologySpreadConstraints` or pod anti-affinity so replicas land on different nodes. Fail (K8S-013): `replicas: 3` with no spread rule — the scheduler may (and often does) place all three on one node. **Blast radius — the "HA that isn't HA" trap a replica count hides:** `replicas: 3` reads as highly available, but with no spread rule a single node failure or drain takes all three down at once, exactly like a single replica. Use the live `-o wide` corroboration to say whether the replicas are co-located *right now* — if they are, mark the finding `validated-live`: this is not a hypothetical, the outage is one node-loss away today. This is why K8S-005 passing (replicas>1) is not the end of the resilience story.
+Healthy: multi-replica critical workloads set `topologySpreadConstraints` or pod anti-affinity so replicas land on different nodes. Fail (K8S-013): `replicas: 3` with no spread rule — the scheduler may (and often does) place all three on one node. **Blast radius — the "HA that isn't HA" trap a replica count hides:** `replicas: 3` reads as highly available, but with no spread rule a single node failure or drain takes all three down at once, exactly like a single replica. `nodes=` is where the pods run *right now*: two or more pods with `nodes=1` are all on one node, so mark the finding `validated-live`: this is not a hypothetical, the outage is one node-loss away today. This is why K8S-005 passing (replicas>1) is not the end of the resilience story.
 
 ## 8. Named defaults
 
@@ -377,12 +394,8 @@ le_kubectl "$KUBE_CONTEXT" get events -A --field-selector type=Warning --sort-by
 # Node/pod usage (K8SRT-004) — only when metrics-server answers; skip with the reason otherwise.
 le_kubectl "$KUBE_CONTEXT" top nodes
 le_kubectl "$KUBE_CONTEXT" top pods -A --sort-by=memory | head -15
-
-# Per-critical-service rollout state and events, keyed on namespace + name from
-# topology-export.json (attributes.namespace + name — never bare name; two services
-# sharing a name in different namespaces are two probe targets).
-probe_rollout "$KUBE_CONTEXT" "$NS" "$SVC"
-probe_events  "$KUBE_CONTEXT" "$NS" "$SVC"
 ```
+
+Per-critical-service rollout state and events come from the loop in the SKILL's Phase 8 block. It reads each namespace and name from `topology-export.json`, so two services that share a name in different namespaces stay two probe targets.
 
 This section has no pass/fail. A probe that returns nothing, times out, or is RBAC-denied is recorded `skipped, reason: <exact error>` — verdict unknown, never healthy. `top` on a cluster without metrics-server (no `metrics.k8s.io` API) is the expected shape on many clusters: skip with that reason; it is not an error and not a finding. Where metrics-server exists, its default RBAC aggregates `system:aggregated-metrics-reader` into the `view` ClusterRole, so the audit credential from the doctor gate usually covers `top`; a denial is still just a skip. A bare `restartCount` with no terminated reason or Warning event is a symptom row in the snapshot table, never a K8SRT finding. This section never calls `logs`; previous-container log depth belongs to `/scoutflo:rca`.
