@@ -432,7 +432,13 @@ Expected: `true`; the workload then rolls out with its previous requests and lim
 
 ## Add disruption budgets
 
-K8S-005. Guarded write. Add a PodDisruptionBudget with `minAvailable` for the critical workload (and raise replicas via the workload's own owner if it is single-replica — replica increase is announced, not silent):
+K8S-005. Guarded write. A budget protects a workload only when it has a spare replica. `minAvailable: 1` on one replica allows no eviction, so every node drain hangs on it. Work in this order:
+
+1. **Raise replicas to 2 or more first**, through the workload's own owner (announced, not silent), and wait until they are ready.
+2. **Then add the budget** below, or keep the existing one if it now allows an eviction.
+3. **If the workload must stay at one replica, do not add `minAvailable: 1`.** Offer the owner the choice: a budget with `maxUnavailable: 1` (drains work, with a short interruption each time), or an exemption that says who moves the pod by hand before maintenance.
+
+For a budget the audit listed as `blocks-drain`, step 1 is normally the whole fix. If its limit is wrong at any replica count (`minAvailable: 100%`, `maxUnavailable: 0`), change the limit in the manifest its owner applies, as its own announced change, with the current limit saved in the change record for rollback.
 
 ```yaml
 # ANNOUNCE this manifest, then create it (kubectl create, not apply)
@@ -443,7 +449,7 @@ spec:
   minAvailable: 1
   selector: { matchLabels: { app: <app> } }
 ```
-Verify the PDB selects the right pods (`kubectl get pdb <app>-pdb -n <ns> -o json | jq '.status.expectedPods'`). **Rollback** deletes the PDB this setup created, in its own fresh shell:
+Verify that the PDB selects the right pods and allows an eviction: `kubectl --context <kube-context> get pdb <app>-pdb -n <ns> -o json | jq '.status | {expectedPods, disruptionsAllowed}'`. Expected: the workload's replica count, and `disruptionsAllowed` of 1 or more. `0` with every pod ready means node drains will hang: raise replicas or roll back. The status can lag a few seconds after creation; re-run before deciding. **Rollback** deletes the PDB this setup created, in its own fresh shell:
 
 ```bash
 set -eu

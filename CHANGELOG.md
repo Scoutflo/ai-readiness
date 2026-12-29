@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.264
+
+`audit-kubernetes` K8S-005 now reports a PodDisruptionBudget that blocks every node drain.
+
+- **What was wrong.** Any budget on a single-replica workload passed. With one replica,
+  `minAvailable: 1` allows no eviction, so node drains and upgrades hang on that pod. The same
+  is true of `minAvailable: 100%` and `maxUnavailable: 0` at any replica count.
+- **What changes in a report.** An application budget that allows no eviction is now
+  `partial` with a K8S-005 finding, so the Reliability category can score lower than before on
+  an unchanged cluster. A single replica with no budget is still a `fail`, and a budget that
+  allows an eviction is still a `pass`. IDs, categories and weights are unchanged. A deliberate
+  blocking budget goes in `exemptions.yaml`.
+- **Selector match.** The check now joins each budget to its workloads by selector, and a
+  denied or malformed read is `blocked` instead of counting as "no budget".
+- **`setup-kubernetes`** raises replicas before it adds a budget, no longer suggests
+  `minAvailable: 1` for a workload that stays at one replica, and checks that the new budget
+  allows an eviction.
+
 ## 0.1.263
 
 Everything left from the maintainer review of `audit-cost`, in one release:

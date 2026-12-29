@@ -95,7 +95,7 @@ case "$ACTION" in
     # These reference checks need raw responses only in a pipe/shell variable;
     # never persist raw Pod specs. Capture the producer status and require one
     # List response: jq on empty stdin alone would otherwise succeed silently.
-    case "${1:-}" in pods|serviceaccounts|networkpolicies|namespaces) :;; *) fail 'unsupported posture read';; esac
+    case "${1:-}" in pods|serviceaccounts|networkpolicies|namespaces|poddisruptionbudgets|deployments,statefulsets) :;; *) fail 'unsupported posture read';; esac
     LIST=$(k8s_cli --context "$CONTEXT" --request-timeout=30s get "$1" -A -o json) || fail 'Kubernetes read blocked; no successful List response'
     printf '%s\n' "$LIST" | jq -e -s 'if length==1 and (.[0]|type)=="object" and (.[0].items|type)=="array" then .[0] else error("expected one Kubernetes List") end' \
       || fail 'Kubernetes read blocked; response was empty, malformed or not a List' ;;

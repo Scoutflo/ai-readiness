@@ -13,8 +13,9 @@ unset KUBECONFIG SCOUTFLO_TARGET SCOUTFLO_K8S_RUN_ID
 mkdir -p "$HOME" "$TASK_TMP/bin"
 PATH="$TASK_TMP/bin:$PATH"; export PATH
 STUB_PODS="$TASK_TMP/pods.json"; STUB_SAS="$TASK_TMP/sa.json"; STUB_NPS="$TASK_TMP/np.json"
+STUB_WORKLOADS="$TASK_TMP/workloads.json"; STUB_PDBS="$TASK_TMP/pdbs.json"
 STUB_KUBECONFIG="$TASK_TMP/chosen-kubeconfig"; STUB_LOG="$TASK_TMP/calls.log"
-export STUB_PODS STUB_SAS STUB_NPS STUB_KUBECONFIG STUB_LOG
+export STUB_PODS STUB_SAS STUB_NPS STUB_WORKLOADS STUB_PDBS STUB_KUBECONFIG STUB_LOG
 printf 'kubernetes:\n  context: example-context\n' > "$SCOUTFLO_CONFIG"
 printf 'export KUBECONFIG="%s"\n' "$STUB_KUBECONFIG" > "$SCOUTFLO_ENV_FILE"
 printf '#!/bin/sh\nexit 1\n' > "$TASK_TMP/bin/yq"
@@ -29,6 +30,8 @@ case "$5" in
   pods) cat "$STUB_PODS" ;;
   serviceaccounts) cat "$STUB_SAS" ;;
   networkpolicies) cat "$STUB_NPS" ;;
+  deployments,statefulsets) cat "$STUB_WORKLOADS" ;;
+  poddisruptionbudgets) cat "$STUB_PDBS" ;;
   namespaces) printf '%s\n' '{"items":[{"metadata":{"name":"app"}},{"metadata":{"name":"other"}}]}' ;;
   pods,*) cat "$STUB_PODS" ;;
   *) exit 92 ;;
@@ -41,7 +44,7 @@ extract() {
     "$ROOT/skills/audit-kubernetes/references/kubernetes-checks.md" > "$TASK_TMP/$1.sh"
   [ -s "$TASK_TMP/$1.sh" ] || fail "missing check $1"
 }
-for id in K8S-003 K8S-008 K8S-009 K8S-011; do extract "$id"; done
+for id in K8S-003 K8S-005 K8S-008 K8S-009 K8S-011; do extract "$id"; done
 check() { "$TEST_SHELL" "$TASK_TMP/$1.sh"; }
 
 echo 'Test 1: effective container hardening preserves false and container-over-Pod precedence'
@@ -143,4 +146,46 @@ sh "$ROOT/skills/audit-kubernetes/scripts/run-state.sh" size >/dev/null
 jq -e '.target=="kubernetes/east" and .context=="example-context"' "$SCOUTFLO_AUDIT_DIR/kubernetes/east/sizing.json" >/dev/null || fail 'store redirected the selected target'
 [ ! -d "$TASK_TMP/store-output" ] || fail 'store redirected the output directory'
 echo PASS
-echo 'Kubernetes posture predicates: 6 cases passed'
+echo 'Test 7: K8S-005 reports missing and drain-blocking budgets, and passes budgets that allow an eviction'
+# Test 6 redirected the target on purpose; restore the single-block config.
+printf 'kubernetes:\n  context: example-context\n' > "$SCOUTFLO_CONFIG"
+printf 'export KUBECONFIG="%s"\n' "$STUB_KUBECONFIG" > "$SCOUTFLO_ENV_FILE"
+unset SCOUTFLO_TARGET
+jq -n '
+  def w($kind;$name;$n): {kind:$kind,metadata:{namespace:"app",name:$name},spec:({template:{metadata:{labels:{app:$name}}}} + (if $n==null then {} else {replicas:$n} end))};
+  {items:[
+    w("Deployment";"bare";1), w("Deployment";"bare-default";null), w("Deployment";"off";0), w("Deployment";"plain-pair";2),
+    w("Deployment";"one-min1";1), w("Deployment";"one-pct";1), w("Deployment";"one-max1";1), w("Deployment";"one-max-pct";1), w("Deployment";"one-min0";1),
+    w("Deployment";"two-min1";2), w("Deployment";"three-full";3), w("Deployment";"three-max0";3), w("Deployment";"three-half";3), w("Deployment";"two-min2";2),
+    w("StatefulSet";"db";1), w("Deployment";"expr";1), w("Deployment";"null-sel";1), w("Deployment";"off-ns";1),
+    w("Deployment";"unset-zero";2), w("Deployment";"unhealthy";2)
+  ]}' > "$STUB_WORKLOADS"
+jq -n '
+  def b($name;$limit): {kind:"PodDisruptionBudget",metadata:{namespace:"app",name:$name},spec:({selector:{matchLabels:{app:$name}}}+$limit),status:{disruptionsAllowed:0}};
+  {items:[
+    b("one-min1";{minAvailable:1}), b("one-pct";{minAvailable:"50%"}), b("one-max1";{maxUnavailable:1}), b("one-max-pct";{maxUnavailable:"25%"}), b("one-min0";{minAvailable:0}),
+    b("two-min1";{minAvailable:1}), b("three-full";{minAvailable:"100%"}), b("three-max0";{maxUnavailable:0}), b("three-half";{minAvailable:"50%"}), b("two-min2";{minAvailable:2}),
+    b("db";{minAvailable:1}), b("off";{minAvailable:1}), b("unset-zero";{}), b("unhealthy";{minAvailable:1}),
+    (b("expr";{maxUnavailable:"0%"}) | .spec.selector={matchExpressions:[{key:"app",operator:"In",values:["expr"]},{key:"legacy",operator:"DoesNotExist"}]}),
+    (b("null-sel";{minAvailable:1}) | del(.spec.selector)),
+    (b("off-ns";{minAvailable:1}) | .metadata.namespace="other")
+  ]}' > "$STUB_PDBS"
+check K8S-005 > "$TASK_TMP/output"
+awk -F '\t' '$1=="no-budget"{print $2}' "$TASK_TMP/output" | LC_ALL=C sort > "$TASK_TMP/actual"
+printf 'Deployment/app/bare\nDeployment/app/bare-default\nDeployment/app/null-sel\nDeployment/app/off-ns\n' > "$TASK_TMP/expected"
+cmp -s "$TASK_TMP/expected" "$TASK_TMP/actual" || { cat "$TASK_TMP/output" >&2; fail 'unprotected single replicas wrong'; }
+awk -F '\t' '$1=="blocks-drain"{print $2}' "$TASK_TMP/output" | LC_ALL=C sort > "$TASK_TMP/actual"
+printf 'app/db\napp/expr\napp/one-min1\napp/one-pct\napp/three-full\napp/three-max0\napp/two-min2\napp/unset-zero\n' > "$TASK_TMP/expected"
+cmp -s "$TASK_TMP/expected" "$TASK_TMP/actual" || { cat "$TASK_TMP/output" >&2; fail 'drain-blocking budgets wrong'; }
+grep -q 'app/one-min1.*minAvailable=1.*replicas=1.*disruptionsAllowed=0.*covers=Deployment/one-min1' "$TASK_TMP/output" || fail 'blocking row lacks its evidence'
+# One budget over two single-replica workloads leaves one eviction free.
+jq -n '{items:[("a","b") as $n | {kind:"Deployment",metadata:{namespace:"app",name:$n},spec:{replicas:1,template:{metadata:{labels:{tier:"web"}}}}}]}' > "$STUB_WORKLOADS"
+jq -n '{items:[{metadata:{namespace:"app",name:"all"},spec:{minAvailable:1,selector:{}}}]}' > "$STUB_PDBS"
+[ -z "$(check K8S-005)" ] || fail 'a shared budget with a free eviction was reported'
+for resource in deployments,statefulsets poddisruptionbudgets; do
+  if (STUB_DENY=$resource; export STUB_DENY; check K8S-005) > "$TASK_TMP/output" 2> "$TASK_TMP/error"; then fail "denied $resource read passed"; fi
+  grep -q 'K8S-005 blocked' "$TASK_TMP/error" || fail 'denied read lacks blocked explanation'
+  [ ! -s "$TASK_TMP/output" ] || fail "denied $resource read still produced rows"
+done
+echo PASS
+echo 'Kubernetes posture predicates: 7 cases passed'
