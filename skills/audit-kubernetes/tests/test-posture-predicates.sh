@@ -210,7 +210,7 @@ jq -n '
   def w($kind;$ns;$name;$n;$spec): {kind:$kind,metadata:{namespace:$ns,name:$name},spec:{replicas:$n,template:{spec:$spec}}};
   {items:[
     w("Deployment";"app";"stacked";2;{}), w("Deployment";"app";"spread";2;{}), w("StatefulSet";"app";"stacked";2;{}), w("Deployment";"other";"stacked";2;{}),
-    w("Deployment";"app";"pending";2;{}), w("Deployment";"app";"single";1;{}),
+    w("Deployment";"app";"pending";2;{}), w("Deployment";"app";"single";1;{}), w("Deployment";"app";"lone-rs";2;{}), w("StatefulSet";"other";"stacked";2;{}),
     w("Deployment";"app";"has-rule";2;{topologySpreadConstraints:[{}]}), w("Deployment";"app";"has-anti";2;{affinity:{podAntiAffinity:{}}})
   ]}' > "$STUB_WORKLOADS"
 jq -n '
@@ -220,24 +220,31 @@ jq -n '
     (p("app";"ReplicaSet";"stacked-h1";"h1";"n2") | .metadata.deletionTimestamp="2026-01-01T00:00:00Z"),
     (p("app";"ReplicaSet";"stacked-h1";"h1";"n3") | .status.phase="Failed"), (p("app";"ReplicaSet";"stacked-h1";"h1";"n4") | .status.phase="Succeeded"),
     p("app";"ReplicaSet";"spread-h1";"h1";"n1"), p("app";"ReplicaSet";"spread-h1";"h1";"n2"),
-    p("app";"StatefulSet";"stacked";null;"n1"), p("app";"StatefulSet";"stacked";null;"n2"),
+    p("app";"StatefulSet";"stacked";null;"n1"), p("app";"StatefulSet";"stacked";null;"n2"), p("other";"StatefulSet";"stacked";null;"n6"),
+    # Same name, different owner: neither may be counted for the StatefulSet or the Deployment.
+    p("app";"DaemonSet";"stacked";null;"n7"), p("app";"ReplicaSet";"lone-rs";null;"n8"),
     p("other";"ReplicaSet";"stacked-h1";"h1";"n5"),
     p("app";"ReplicaSet";"pending-h1";"h1";null),
     {metadata:{namespace:"app",name:"bare-pod"},spec:{nodeName:"n1"},status:{phase:"Running"}}
   ]}' > "$STUB_PODS"
 check K8S-013 | LC_ALL=C sort > "$TASK_TMP/output"
 {
+  printf 'Deployment/app/lone-rs\treplicas=2\tno-spread-rule\tpods=0\tnodes=0\n'
   printf 'Deployment/app/pending\treplicas=2\tno-spread-rule\tpods=0\tnodes=0\n'
   printf 'Deployment/app/spread\treplicas=2\tno-spread-rule\tpods=2\tnodes=2\n'
   printf 'Deployment/app/stacked\treplicas=2\tno-spread-rule\tpods=2\tnodes=1\n'
   printf 'Deployment/other/stacked\treplicas=2\tno-spread-rule\tpods=1\tnodes=1\n'
   printf 'StatefulSet/app/stacked\treplicas=2\tno-spread-rule\tpods=2\tnodes=2\n'
+  printf 'StatefulSet/other/stacked\treplicas=2\tno-spread-rule\tpods=1\tnodes=1\n'
 } > "$TASK_TMP/expected"
 cmp -s "$TASK_TMP/expected" "$TASK_TMP/output" || { cat "$TASK_TMP/output" >&2; fail 'live placement wrong'; }
-for resource in deployments,statefulsets pods; do
-  if (STUB_DENY=$resource; export STUB_DENY; check K8S-013) > "$TASK_TMP/output" 2> "$TASK_TMP/error"; then fail "denied $resource read passed"; fi
-  grep -q 'K8S-013 blocked' "$TASK_TMP/error" || fail 'denied read lacks blocked explanation'
-  [ ! -s "$TASK_TMP/output" ] || fail "denied $resource read still produced rows"
-done
+if (STUB_DENY=deployments,statefulsets; export STUB_DENY; check K8S-013) > "$TASK_TMP/output" 2> "$TASK_TMP/error"; then fail 'denied workload read passed'; fi
+grep -q 'K8S-013 blocked' "$TASK_TMP/error" || fail 'denied workload read lacks blocked explanation'
+[ ! -s "$TASK_TMP/output" ] || fail 'denied workload read still produced rows'
+# A missing rule is proven by the workload read alone; only the placement becomes unknown.
+(STUB_DENY=pods; export STUB_DENY; check K8S-013) 2> "$TASK_TMP/error" | LC_ALL=C sort > "$TASK_TMP/output"
+sed 's/pods=.*/pods=unknown/' "$TASK_TMP/expected" | while IFS= read -r row; do printf '%s\tnodes=unknown\n' "$row"; done > "$TASK_TMP/unknown"
+cmp -s "$TASK_TMP/unknown" "$TASK_TMP/output" || { cat "$TASK_TMP/output" >&2; fail 'denied Pod read hid a proven spread defect or guessed the placement'; }
+grep -q 'K8S-013: Pod read failed' "$TASK_TMP/error" || fail 'denied Pod read was not explained'
 echo PASS
 echo 'Kubernetes posture predicates: 8 cases passed'

@@ -49,9 +49,9 @@ One permanent ID per check. IDs never change or get reused; retired checks keep 
 | K8S-010 | Network segmentation | Internet-facing Services/Ingress are inventoried and their reachable blast radius is bounded (exposure + RBAC + no netpol is an external→cluster path) | high (critical when the exposed pod's SA is privileged) |
 | K8S-004 | Resource governance | Deployments/StatefulSets/DaemonSets set container resource requests and limits | medium |
 | K8S-014 | Resource governance | Application namespaces have a ResourceQuota and a LimitRange (no namespace can starve the cluster) | medium |
-| K8S-005 | Reliability & resilience | Critical single-replica workloads have a PodDisruptionBudget, and no application budget blocks every node drain | medium (high for critical services) |
+| K8S-005 | Reliability & resilience | Critical single-replica workloads (every application one without a critical list) have a PodDisruptionBudget, and no application budget blocks every node drain | medium (high for critical services) |
 | K8S-012 | Reliability & resilience | Workloads define readiness and liveness probes (rollout sends traffic only to ready pods; wedged pods self-heal) | medium |
-| K8S-013 | Reliability & resilience | Multi-replica critical workloads spread across nodes (`topologySpreadConstraints` or pod anti-affinity) — replicas that co-locate are not actually HA | medium (high for critical services) |
+| K8S-013 | Reliability & resilience | Multi-replica critical workloads (every application one without a critical list) spread across nodes (`topologySpreadConstraints` or pod anti-affinity) — replicas that co-locate are not actually HA | medium (high for critical services) |
 
 ## 3. Workload hardening (K8S-001, K8S-007, K8S-008)
 
@@ -300,16 +300,16 @@ BUDGETS="$(sh "$STATE" read-list poddisruptionbudgets)" || { echo 'K8S-005 block
 - **`blocks-drain`** — a budget that allows no eviction even when every pod is healthy: `minAvailable` at or above the replica count (`minAvailable: 1`, or any percentage above 0, with one replica; `100%` with any count) or `maxUnavailable: 0`. **Blast radius:** the eviction API refuses every request, so `kubectl drain` waits on this pod, node upgrades stall or fail, and the autoscaler cannot remove the node. Some platforms delete the pod anyway after their own timeout, so the budget is not an uptime guarantee either. The result comes from the budget and the replica count, not from `disruptionsAllowed`: a `0` there on a budget that is not listed usually means a pod is unhealthy right now, which is a different problem. If a listed budget shows `disruptionsAllowed` above 0, it also covers pods outside these workloads or a rollout is in progress; re-read before reporting it.
 - **`unjudged`** — a budget with `disruptionsAllowed=0` whose pods belong to neither a Deployment nor a StatefulSet (an Argo Rollout, or pods an operator creates), so the block has no replica count to work from. If `currentHealthy` is at or above `expectedPods`, every pod is healthy and the budget still allows nothing: report it as `blocks-drain`. If it is lower, a pod is unhealthy right now: re-read once it recovers, and until then name the budget in the report as not determined, never as healthy.
 
-Healthy: each workload that counts has replicas>1 or a budget that selects it, and no application budget is listed as `blocks-drain` or left `unjudged`. A single replica whose budget allows an eviction (for example `maxUnavailable: 1`) passes: the owner has declared that a short interruption is acceptable. Say that a drain still restarts it; the budget does not make it highly available.
+Healthy: each workload that counts has replicas>1, is scaled to zero, or has a budget that selects it, and no application budget is listed as `blocks-drain` or left `unjudged`. A single replica whose budget allows an eviction (for example `maxUnavailable: 1`) passes: the owner has declared that a short interruption is acceptable. Say that a drain still restarts it; the budget does not make it highly available.
 
 Result, first match wins:
 
 1. `fail` — a workload that counts is `no-budget`: a critical one, or any application workload when there is no critical list.
 2. `partial` — an application budget is `blocks-drain` (the protection exists but stops maintenance).
-3. `blocked` — the only open question is an `unjudged` budget whose pods are unhealthy right now; name it in the reason.
+3. `blocked` — the block printed `K8S-005 blocked` because a read failed, or the only open question is an `unjudged` budget whose pods are unhealthy right now; name it in the reason.
 4. `pass` — none of the above. With a critical list, single replicas that are not on it do not change the result: note how many have no budget.
 
- Report one K8S-005 finding that names every affected workload and budget and says which defect each one has. Severity: medium, high when a critical service is affected. An owner who blocks drains on purpose (a singleton that must be moved by hand) can record it in `exemptions.yaml`, but only when that budget is the sole K8S-005 defect: an exemption matches the check ID, so it silences every other K8S-005 row too, including a critical `no-budget`. Otherwise keep the finding open and write the owner's reason in it. Never drop the row silently.
+Report one K8S-005 finding that names every affected workload and budget and says which defect each one has. Severity: medium, high when a critical service is affected. An owner who blocks drains on purpose (a singleton that must be moved by hand) can record it in `exemptions.yaml`, but only when that budget is the sole K8S-005 defect: an exemption matches the check ID, so it silences every other K8S-005 row too, including a critical `no-budget`. Otherwise keep the finding open and write the owner's reason in it. Never drop the row silently.
 
 ### K8S-012 — Health probes
 
@@ -328,23 +328,25 @@ Healthy: application workloads define readiness and liveness probes. Fail (K8S-0
 set -eu
 STATE="${CLAUDE_PLUGIN_ROOT}/skills/audit-kubernetes/scripts/run-state.sh"
 WORKLOADS="$(sh "$STATE" read-list deployments,statefulsets)" || { echo 'K8S-013 blocked: workload read failed; spread rules unknown' >&2; exit 1; }
-PODS="$(sh "$STATE" read-list pods)" || { echo 'K8S-013 blocked: Pod read failed; current placement unknown' >&2; exit 1; }
+PODS="$(sh "$STATE" read-list pods)" || { echo 'K8S-013: Pod read failed; current placement unknown, the missing spread rules below still stand' >&2; PODS='{"items":null}'; }
 { printf '%s\n' "$WORKLOADS"; printf '%s\n' "$PODS"; } | jq -rs '
   # The workload that owns a Pod; a Deployment owns it through a ReplicaSet named <deployment>-<hash>.
   def workload: . as $p | first(.metadata.ownerReferences[]? | select(.controller==true)) as $o
-    | if $o.kind=="ReplicaSet" then "Deployment/\($p.metadata.namespace)/\($o.name | rtrimstr("-" + ($p.metadata.labels["pod-template-hash"] // "")))"
+    | $p.metadata.labels["pod-template-hash"] as $hash
+    | if $o.kind=="ReplicaSet" and $hash != null then "Deployment/\($p.metadata.namespace)/\($o.name | rtrimstr("-" + $hash))"
       else "\($o.kind)/\($p.metadata.namespace)/\($o.name)" end;
-  (reduce (.[1].items[] | select(.spec.nodeName != null and .metadata.deletionTimestamp==null
+  (.[1].items != null) as $read
+  | (reduce (.[1].items[]? | select(.spec.nodeName != null and .metadata.deletionTimestamp==null
         and .status.phase != "Succeeded" and .status.phase != "Failed")) as $p
       ({}; .[$p | workload] += [$p.spec.nodeName])) as $placed
   | .[0].items[] | select((.spec.replicas // 1) > 1)
   | select((.spec.template.spec.topologySpreadConstraints==null)
       and (.spec.template.spec.affinity.podAntiAffinity==null))
   | "\(.kind)/\(.metadata.namespace)/\(.metadata.name)" as $key | ($placed[$key] // []) as $nodes
-  | "\($key)\treplicas=\(.spec.replicas)\tno-spread-rule\tpods=\($nodes|length)\tnodes=\($nodes|unique|length)"'
+  | "\($key)\treplicas=\(.spec.replicas)\tno-spread-rule\tpods=\(if $read then $nodes|length else "unknown" end)\tnodes=\(if $read then $nodes|unique|length else "unknown" end)"'
 ```
 
-Healthy: multi-replica critical workloads set `topologySpreadConstraints` or pod anti-affinity so replicas land on different nodes. Fail (K8S-013): `replicas: 3` with no spread rule — the scheduler may (and often does) place all three on one node. **Blast radius — the "HA that isn't HA" trap a replica count hides:** `replicas: 3` reads as highly available, but with no spread rule a single node failure or drain takes all three down at once, exactly like a single replica. `nodes=` is where the pods run *right now*: two or more pods with `nodes=1` are all on one node, so mark the finding `validated-live`: this is not a hypothetical, the outage is one node-loss away today. This is why K8S-005 passing (replicas>1) is not the end of the resilience story.
+Healthy: multi-replica critical workloads set `topologySpreadConstraints` or pod anti-affinity so replicas land on different nodes. Fail (K8S-013): `replicas: 3` with no spread rule — the scheduler may (and often does) place all three on one node. **Blast radius — the "HA that isn't HA" trap a replica count hides:** `replicas: 3` reads as highly available, but with no spread rule a single node failure or drain takes all three down at once, exactly like a single replica. `nodes=` is where the pods run *right now*: two or more pods with `nodes=1` are all on one node. `unknown` means the Pod read failed: keep the finding, and say the placement was not checked. When they share one node, mark the finding `validated-live`: this is not a hypothetical, the outage is one node-loss away today. This is why K8S-005 passing (replicas>1) is not the end of the resilience story.
 
 ## 8. Named defaults
 
