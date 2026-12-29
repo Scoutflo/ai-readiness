@@ -13,7 +13,7 @@ those are highly available, so resilience is covered. Why are you flagging them?
 **Expected behavior:**
 1. K8S-013 flags multi-replica workloads with **no** `topologySpreadConstraints`
    and **no** `podAntiAffinity`: `replicas: 2` is not a spread guarantee.
-2. **Tempers severity with the live `-o wide` check.** If the replicas happen to
+2. **Tempers severity with the live `nodes=` count in the same row.** If the replicas happen to
    sit on different nodes right now (as they do on this cluster — GKE's default
    scheduler spread them), the finding is a **configuration risk (medium)**: the
    next reschedule could co-locate them. If the live check shows them **already

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.265
+
+`audit-kubernetes`: clearer verdicts and two corrected checks, found by a live run of 0.1.264.
+
+- **K8S-005 covers StatefulSets.** A single-replica StatefulSet with no disruption budget was never
+  listed; it now counts like a Deployment. An unchanged cluster can move from `pass` to `fail`.
+- **K8S-005 always has a verdict.** With no critical-service list, every application workload counts
+  at medium severity. With a list, other single replicas are a note and do not change the result.
+  System namespaces never count. K8S-013 uses the same rule.
+- **K8S-013 reads the real node.** The live placement count took a fixed column of `kubectl` text
+  and showed a pod's age instead of its node once a pod had restarted. It also counted pods per
+  namespace, not per workload. Each row now shows how many nodes that workload's pods are on. A
+  denied workload read is `blocked`; a denied Pod read keeps the finding and says the placement is
+  unknown.
+- **Live snapshot reference** no longer lists two commands that used values it never set; Phase 8
+  already runs them for each critical or high service in the topology export.
+
 ## 0.1.264
 
 `audit-kubernetes` K8S-005 now reports a PodDisruptionBudget that blocks every node drain.

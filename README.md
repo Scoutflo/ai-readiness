@@ -103,6 +103,9 @@ Green = read-only (safe, changes nothing) · amber = write, gated behind your co
 
 ## What's new (latest release)
 
+**0.1.265** makes the Kubernetes audit cover single-replica StatefulSets that have no
+disruption budget, and show how many nodes the replicas of a workload with no spread rule really run on.
+
 **0.1.264** makes the Kubernetes audit report a disruption budget that blocks every node
 drain, such as `minAvailable: 1` on a single replica, which used to pass.
 
